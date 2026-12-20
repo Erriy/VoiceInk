@@ -14,9 +14,10 @@ import os
 enum VoiceprintMossFormer2Model {
     static let modelID = "mossformer2-ss-16k-fp16"
     static let onnxRevision = "291614c7539242b840e9662f18f8b2d551255461"
-    private static let onnxDownloadURL = URL(
-        string: "https://huggingface.co/iazShadow/mossformer2-ss-16k-onnx/resolve/\(onnxRevision)/mossformer2_ss_16k.onnx"
-    )!
+    private static let onnxDownloadURLs: [URL] = [
+        URL(string: "https://hf-mirror.com/iazShadow/mossformer2-ss-16k-onnx/resolve/\(onnxRevision)/mossformer2_ss_16k.onnx")!,
+        URL(string: "https://huggingface.co/iazShadow/mossformer2-ss-16k-onnx/resolve/\(onnxRevision)/mossformer2_ss_16k.onnx")!,
+    ]
     private static let weightsFilename = "mossformer2_ss_16k_fp16.safetensors"
 
     static var modelDirectory: URL {
@@ -59,21 +60,24 @@ enum VoiceprintMossFormer2Model {
 
         progress(0.0, "正在下载 MossFormer2 权重（约 228 MB，完成后自动压缩为 112 MB FP16）…")
 
-        // Stream-download to disk with progress reporting & up to 3 retries on transient TLS errors.
+        // Try domestic mirror (hf-mirror.com) first with 8-way parallel Range download,
+        // falling back to huggingface.co only if the mirror fails.
         var lastError: Error?
         var downloaded = false
-        for attempt in 1...3 {
-            do {
-                try await streamDownload(from: onnxDownloadURL, to: tmpOnnxURL) { fraction in
-                    progress(fraction * 0.85, String(format: "正在下载 MossFormer2（%d%%）…", Int(fraction * 100)))
-                }
-                downloaded = true
-                break
-            } catch {
-                lastError = error
-                try? fm.removeItem(at: tmpOnnxURL)
-                if attempt < 3 {
-                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 800_000_000)
+        sourceLoop: for downloadURL in onnxDownloadURLs {
+            for attempt in 1...2 {
+                do {
+                    try await streamDownload(from: downloadURL, to: tmpOnnxURL) { fraction in
+                        progress(fraction * 0.85, String(format: "正在下载 MossFormer2（%d%%）…", Int(fraction * 100)))
+                    }
+                    downloaded = true
+                    break sourceLoop
+                } catch {
+                    lastError = error
+                    try? fm.removeItem(at: tmpOnnxURL)
+                    if attempt < 2 {
+                        try? await Task.sleep(nanoseconds: 800_000_000)
+                    }
                 }
             }
         }

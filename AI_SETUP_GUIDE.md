@@ -172,7 +172,7 @@ The app downloads this automatically on first enrollment, but pre-downloading it
 ```zsh
 MODEL_DIR="$HOME/Library/Application Support/com.prakashjoshipax.VoiceInk/VoiceprintLock/campplus-v2-f316edb"
 REV="f316edbc70d9023a94aaf8965538aba4330dc28e"
-BASE="https://huggingface.co/FluidInference/campplus-coreml/resolve/$REV"
+BASE="https://hf-mirror.com/FluidInference/campplus-coreml/resolve/$REV"
 FILES=(
   "CamPlusPreprocessor_v2.mlmodelc/analytics/coremldata.bin"
   "CamPlusPreprocessor_v2.mlmodelc/coremldata.bin"

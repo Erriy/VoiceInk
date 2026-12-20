@@ -15,7 +15,10 @@ enum VoiceprintSpeakerModel {
     static let modelID = "campplus-v2-f316edb"
     static let embeddingDimension = 192
     static let revision = "f316edbc70d9023a94aaf8965538aba4330dc28e"
-    private static let baseURL = "https://huggingface.co/FluidInference/campplus-coreml/resolve/\(revision)/"
+    private static let baseURLs = [
+        "https://hf-mirror.com/FluidInference/campplus-coreml/resolve/\(revision)/",
+        "https://huggingface.co/FluidInference/campplus-coreml/resolve/\(revision)/",
+    ]
     private static let files = [
         "CamPlusPreprocessor_v2.mlmodelc/analytics/coremldata.bin",
         "CamPlusPreprocessor_v2.mlmodelc/coremldata.bin",
@@ -77,40 +80,35 @@ enum VoiceprintSpeakerModel {
 
         progress(0)
         for (idx, rel) in files.enumerated() {
-            guard let url = URL(string: baseURL + rel) else {
-                throw NSError(
-                    domain: "VoiceprintSpeakerModel",
-                    code: 10,
-                    userInfo: [NSLocalizedDescriptionKey: "Invalid download URL for \(rel)"]
-                )
-            }
-
-            // Retry up to 3 times on transient TLS / network hiccups.
+            // Try domestic mirror (hf-mirror.com) first, falling back to huggingface.co only if needed.
             var lastError: Error?
             var downloaded = false
-            for attempt in 1...3 {
-                do {
-                    let (tempFile, resp) = try await URLSession.shared.download(from: url)
-                    if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                        try? fm.removeItem(at: tempFile)
-                        throw NSError(
-                            domain: "VoiceprintSpeakerModel",
-                            code: http.statusCode,
-                            userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode) while downloading \(rel)"]
-                        )
-                    }
-                    let dst = tmpDir.appendingPathComponent(rel)
-                    try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    if fm.fileExists(atPath: dst.path) {
-                        try fm.removeItem(at: dst)
-                    }
-                    try fm.moveItem(at: tempFile, to: dst)
-                    downloaded = true
-                    break
-                } catch {
-                    lastError = error
-                    if attempt < 3 {
-                        try? await Task.sleep(nanoseconds: UInt64(attempt) * 500_000_000)
+            sourceLoop: for base in baseURLs {
+                guard let url = URL(string: base + rel) else { continue }
+                for attempt in 1...3 {
+                    do {
+                        let (tempFile, resp) = try await URLSession.shared.download(from: url)
+                        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                            try? fm.removeItem(at: tempFile)
+                            throw NSError(
+                                domain: "VoiceprintSpeakerModel",
+                                code: http.statusCode,
+                                userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode) while downloading \(rel)"]
+                            )
+                        }
+                        let dst = tmpDir.appendingPathComponent(rel)
+                        try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        if fm.fileExists(atPath: dst.path) {
+                            try fm.removeItem(at: dst)
+                        }
+                        try fm.moveItem(at: tempFile, to: dst)
+                        downloaded = true
+                        break sourceLoop
+                    } catch {
+                        lastError = error
+                        if attempt < 3 {
+                            try? await Task.sleep(nanoseconds: UInt64(attempt) * 500_000_000)
+                        }
                     }
                 }
             }
