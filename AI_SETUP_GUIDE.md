@@ -17,23 +17,44 @@ If you are an AI agent executing this guide on a user's Mac, **you MUST follow t
 
 ---
 
-## 1. Environment Preflight Check
+## 1. Environment Preflight & Capability Detection (环境与可用能力自动检测)
 
-Run this read-only check first:
+Run this read-only check first to inspect build prerequisites, Mac hardware, microphones, existing models, and available local AI enhancement engines (such as Ollama):
 
 ```zsh
+echo "=== OS, Chip & RAM ==="
 sw_vers
 uname -m
+sysctl -n hw.memsize | awk '{printf "RAM: %.0f GB\n", $1/1024/1024/1024}'
+
+echo "=== Xcode & Dependencies ==="
 ls -ld /Applications/Xcode.app 2>/dev/null || echo "MISSING: Xcode.app (macOS 15+ SDK required)"
-DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -version
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -version 2>/dev/null || true
 ls -ld /Applications/VoiceInk.app 2>/dev/null || echo "No existing VoiceInk.app"
 ls -ld "$HOME/VoiceInk-Dependencies/whisper.cpp/build-apple/whisper.xcframework" 2>/dev/null || echo "Need to build whisper.xcframework"
+
+echo "=== Existing Local VoiceInk Models ==="
+ls -lh "$HOME/Library/Application Support/com.prakashjoshipax.VoiceInk/TranscribeCpp" 2>/dev/null || echo "No TranscribeCpp models yet"
+ls -lh "$HOME/Library/Application Support/com.prakashjoshipax.VoiceInk/WhisperModels" 2>/dev/null || echo "No Whisper models yet"
+
+echo "=== Local AI Enhancement Capabilities (Ollama, etc.) ==="
+if command -v ollama >/dev/null 2>&1; then
+  echo "Ollama installed:"
+  ollama list 2>/dev/null || echo "(Ollama installed but daemon not running)"
+else
+  echo "Ollama: not installed"
+fi
+
+echo "=== Microphones ==="
+system_profiler SPAudioDataType 2>/dev/null | grep -E "^\s{8}[^ ]|Default Input Device|Input Channels" | head -n 25 || true
 ```
 
 **Requirements:**
 - macOS 15.0+ (Apple Silicon strongly recommended for CoreML / ANE acceleration, ~5–7 ms/sec)
 - Full **Xcode.app** installed (Command Line Tools alone cannot build `.xcodeproj`)
 - `git` and `cmake` (if `whisper.xcframework` needs to be built from scratch)
+
+> **Agent Instruction**: Based on the detection results above (RAM size, whether Ollama / local models already exist), present **interactive choices** to the user in Section 7 instead of hardcoding a single model or AI provider!
 
 ---
 
@@ -199,21 +220,63 @@ pgrep -fl "/Applications/VoiceInk.app/Contents/MacOS/VoiceInk"
 
 ---
 
-## 7. Post-Install User Configuration Guide (Share With User After Launch)
+## 7. Interactive Post-Install Configuration Guide (按本机环境自选配置)
 
-Tell the user to complete these 4 steps inside VoiceInk:
+> **Agent Instruction (Important!)**: Do **NOT** force a single fixed ASR model or AI enhancement provider. Use the environment scan from **Section 1** (RAM, existing downloaded models, whether Ollama is installed) and ask the user to choose from the clear options below (putting the recommended choice first). If the user is unsure between two models, offer to help them test both side-by-side with the same spoken sentence!
 
-1. **Open VoiceInk → `Audio` → `Voiceprint Lock (插件)`** (default state is **OFF**).
-2. **Enroll Primary Voiceprint (Anchor)**:
-   - Click **「选择 / 预览文案」** to pick from their own mixed Chinese/English history or 5 built-in templates.
-   - Click **「录制我的声纹」** (max 60s, relaxed elapsed timer; click **「完成录制」** any time after 6s — ~15–20s of natural speech is ideal).
-3. **Toggle ON & Tune Threshold**:
-   - Turn ON **「启用声纹锁（仅识别我的声音）」** (also available as a 1-click toggle in the top Menu Bar).
-   - Keep **Threshold** at the recommended **`0.35`** (range `0.20 ~ 0.65`). Check the bottom diagnostic line (`上次检测：...`) after a couple of dictations.
-4. **Optional Office-Safe Continuous Learning / Extra Mic Support**:
-   - Switching mics/headsets or speaking softly? Click **「追加样本」** (max 45s, finish after 4s) in a quiet moment to add a sub-prototype (up to 6).
-   - Optionally enable **「自动学习我的声纹变化（办公室防污染模式）」** (default OFF; only learns when 0 blocks dropped, ≥3s, RMS ≥ -32 dBFS, every block ≥ 0.55, anchor similarity `0.58 ~ 0.82`).
-   - Anytime you want to revert learned prototypes, click **「清空学习记录」** (immutable primary voiceprint stays intact).
+### 7.1 macOS System Permissions (系统权限)
+1. **Microphone (麦克风)**：首次触发录音或录制声纹时点击「允许」。
+2. **Accessibility (辅助功能)**：在「系统设置 → 隐私与安全性 → 辅助功能」中勾选 `VoiceInk`（用于全局 `Fn` 快捷键监听与自动粘贴到当前输入框）。
+
+### 7.2 Step A · 选择本地语音转写模型 (AI Models — 可让用户按内存/语种自选或实测对比)
+向用户展示检测到的本机内存与已有模型，提供以下选项：
+- **选项 1（推荐 · 16GB+ 内存，中文与中英混杂最佳）**：**`Cohere Transcribe 2.0`**（本地 `transcribe.cpp` GGUF，约 1.3 GB，纯离线运行，实测中文+英文术语混杂最准确、标点自然）。
+- **选项 2（轻量/极速 · 8GB 内存或低延迟优先）**：**`Cohere Transcribe 2.0 Nano`** / **`Qwen3-ASR 0.6B`** / **`Parakeet`**（体积更小、出字更快）。
+- **选项 3（多语种经典方案）**：**`Whisper`** 系列模型，或用户自备云端转写 API（Groq / Deepgram / Gemini 等）。
+- **实测对比建议**：如果用户拿不准，引导用户在 VoiceInk 左侧 **AI Models** 下载 1~2 个候选模型，用同一句中英混杂长句各试一次，直接对比延迟和错字率后再拍板。
+
+### 7.3 Step B · 选择 AI 文本润色方案 (Enhancement — 完全可选，按环境推荐)
+根据 Section 1 检测结果（例如本机有没有安装 Ollama）向用户提供 **4 选 1** 方案：
+- **方案 1 · 不开启 AI 润色（最简、最快、零费用）**：
+  - 直接关闭 AI 润色，仅使用本地转写模型（如 `Cohere Transcribe 2.0` 原生标点和通顺度已经不错）直接上屏，速度最快、无需任何外部服务。
+- **方案 2 · VoiceInk 自带本地润色（纯离线零费用）**：
+  - 使用 VoiceInk 内置本地模型（如 VoiceInk Refine）完成基础去口癖与格式化，完全不联网。
+- **方案 3 · 本机 Ollama 本地润色（若 Section 1 检测到已装 Ollama，纯离线免费）**：
+  - 在 VoiceInk Enhancement 中选择 **Ollama**，直接使用本机已有小模型（如 `qwen2.5:3b` / `qwen2.5:7b`）润色，兼顾隐私与零 API 费用。
+- **方案 4（推荐 · 润色质量与性价比兼顾）· 云端 DeepSeek / 自有 API**：
+  - 选择 **Custom（OpenAI 兼容接口）**（或 OpenAI / Gemini / Claude / Groq 等用户已有账号的提供商）：
+    - 以 **DeepSeek** 为例：
+      - **Base URL**：`https://api.deepseek.com/v1/chat/completions`
+      - **Model**：`deepseek-chat`（或账号可用的快速模型，如 `deepseek-flash`）
+      - **API Key**：填入**用户自己的 API Key**（仅存本机 Keychain，切勿写入 Git）
+  - 搭配本 Fork 的「空文本自动跳过 AI 润色」+「`Fn` 组合键取消」，日常 API 消耗极低。
+
+### 7.4 Step C · 语音输入快捷键与音频行为 (Shortcuts & Audio)
+1. **设置快捷键**（保留用户原有习惯，或采用推荐方案）：
+   - **推荐方案**：在 **Settings / Shortcuts** 中将主录音快捷键设为 **`Fn`（Globe）**，触发模式选 **Push to Talk（按住说话）**——按住说话、松手即上屏。
+   - **防误触保障**：本 Fork 增强了单修饰键打断机制，按住 `Fn` 后只要再按 `F10`（静音）、`F11/F12`（音量）、方向键或 `Ctrl/Cmd` 等组合键，无论按住多久都会瞬间取消录音，零误触。
+2. **音频输入与防串音**：进入左侧 **Audio**：
+   - 在 **Audio Input** 选择常用麦克风（或使用 Priority Order 配置多麦优先级，如外接麦/iPhone 麦 → MacBook Pro 内置麦）；
+   - 在 **Recording Behavior** 按需开启 **Mute Audio While Recording**（录音时静音系统）或 **Pause Media While Recording**（录音时暂停媒体）。
+
+### 7.5 Step D · 开启声纹锁与录制声纹 (Voiceprint Lock — 默认关闭，按需开启)
+1. 打开 VoiceInk 主窗口 → 左侧 **Audio** → 找到 **Voiceprint Lock (插件)** 卡片（**默认关闭**）。
+2. **录制主声纹（仅需一次，不可变锚点）**：
+   - 点击 **「选择 / 预览文案」**，可从你之前说过的**真实历史语句（中英混杂优先）**或 **5 套内置多场景模板**里挑选文案（支持点「换一条」）；
+   - 点击 **「录制我的声纹」**，用平时正常音量和语速从容朗读（上限 **60 秒**，录满 **6 秒**即可随时点高亮的 **「完成录制」**，建议自然读 **15~20 秒**，中途也可点「换一条」多读几句）。
+3. **一键开启与阈值微调**：
+   - 打开 **「启用声纹锁（仅识别我的声音）」**（也可随时在**顶部菜单栏下拉菜单**一键热开关；关闭时立即释放模型内存）；
+   - **严格度阈值**推荐保持默认 **`0.35`**（范围 `0.20 ~ 0.65`）。每次录音后卡片底部会显示 `上次检测：...` 相似度分数，方便根据环境微调。
+4. **多麦克风 / 轻声 / 办公室持续学习（均可选）**：
+   - **手动追加样本（最稳零风险）**：换用耳机/iPhone 麦或模拟办公室轻声说话时，挑安静瞬间点 **「追加样本」**（上限 45 秒，满 4 秒可点完成），最多可存 6 个子模板；
+   - **自动学习（默认关闭）**：可按需开启 **「自动学习我的声纹变化（办公室防污染模式）」**，内置 6 重护栏（0 旁人过滤块、≥3 秒、RMS ≥ -32 dBFS、逐秒 ≥0.55、锁定主声纹 `0.58~0.82`、30 秒冷却）；
+   - **随时无损还原**：点 **「清空学习记录」** 可 1 秒清空所有子模板，保留最初录制的干净主声纹。
+
+### 7.6 Quick 4-Step Verification Checklist (4 步快速验收)
+1. **正常长短句**：按住 `Fn` 分别说一段中英混杂长句和 2 字短口令（如「好的」），确认完整上屏、不丢开头字。
+2. **纯外放拦截**：自己不出声，手机外放别人说话按住 `Fn` 录 4~5 秒松手，确认弹出「声纹锁已拦截非本人声音」且零输出。
+3. **夹心混音**：手机持续外放，按住 `Fn` 先等 2 秒 → 说一句话 → 再等 2 秒松手，确认只输出你中间说的那一句。
+4. **`Fn` 组合键防误触**：按住 `Fn` 浮窗出现后再按 `F10` 或 `Ctrl`，确认浮窗瞬间消失取消。
 
 ---
 
