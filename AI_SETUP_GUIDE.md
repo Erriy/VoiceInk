@@ -296,8 +296,10 @@ pgrep -fl "/Applications/VoiceInk.app/Contents/MacOS/VoiceInk"
    - **Microphone Mode** 选 **`Selected Microphone`**，指定你常用的固定麦（如 `MacBook Pro 麦克风`）；
    - 确认已开启 **「禁止自动使用 iPhone 连续互通麦克风」** 和 **「严格仅用所选麦克风（不可用时不自动切换）」**，防止合盖/锁屏时自动劫持手机麦；
    - **Recording Behavior**：保持 **Mute Audio While Recording = 关闭**、**Pause Media While Recording = 关闭**（边看视频边说话不打断视频）。
-3. **补充个人词典（左侧 Dictionary → Vocabulary，强烈建议！）**：
-   - 点击批量添加你常用的高频中英专业词（逗号分隔，例如：`声纹锁, VoiceInk, DeepSeek, CAM++, CoreML, warning, PR, CI, GitHub, Xcode`），可显著消灭谐音错字。
+3. **配置个人业务词典（左侧 Dictionary，显著提升专有名词与中英混说准确率！）**：
+   - **Vocabulary（自定义词表 —— 推荐优先使用）**：把你的业务专有名词、内部系统/项目名、同事姓名、中英文技术缩写批量加进去（逗号分隔，例如：`声纹锁, VoiceInk, DeepSeek, CAM++, CoreML, MossFormer2, 灰度集群, warning, PR, CI, GitHub`）。VoiceInk 每次润色时会自动把词表（最多前 500 个词）放进 `<VOCABULARY>` 和识别文本一起发给 DeepSeek，让大模型结合上下文自动把听错的词选回正确拼写。
+   - **Word Replacements（词替换 —— 专治固定谐音错字）**：如果本地识别模型总是把某个词稳定听错成固定错字（比如总把 `联调` 听成 `链条`、把 `warning` 听成 `八年`），在这里加一条 `错词 → 正确词` 规则；它会在发给 DeepSeek **之前**做 100% 确定性的硬替换。
+   - **Auto-Learn（自动学习）& 屏幕上下文（可选提效）**：开启词典里的 **Auto-Learn** 后，每次你把粘贴出来的错词手动改对，VoiceInk 会记录下来并自动建议写入词替换；开启 **Screen Context（屏幕上下文）** 后，当前窗口里出现的新项目名、人名、代码变量也会在录音时自动抽词并传给 DeepSeek 参考，无需提前录入。
 
 ---
 
@@ -343,7 +345,21 @@ pgrep -fl "/Applications/VoiceInk.app/Contents/MacOS/VoiceInk"
 
 ---
 
-## 9. 关键改动文件索引（供开发者维护 / Upstream Rebase）
+## 9. 常见问题与效果调优速查（用户遇到问题时，AI 按此直接排查）
+
+| 遇到的问题 | 原因与解决方法 |
+| :--- | :--- |
+| **某些业务专有词、项目名、人名或英文缩写识别不准** | 1. 在左侧 **Dictionary → Vocabulary** 加入这些专有词（逗号批量添加），VoiceInk 会自动连同识别文本一起发给 DeepSeek 结合上下文纠偏；<br>2. 如果某词总是被固定听错成同一个错字（如 `链条 → 联调`），加到 **Dictionary → Word Replacements** 做确定性硬替换；<br>3. 开启 **Auto-Learn**（手动改错后自动学会）与 **Screen Context**（自动参考当前屏幕里的名词/代码）。 |
+| **重编译安装后按 `Fn` 没反应，或识别完不自动粘贴** | 本地自签名每次重编签名哈希都会变化，macOS 辅助功能旧条目虽显示已勾选但实际失效。前往 **系统设置 → 隐私与安全性 → 辅助功能**，选中旧 `VoiceInk` 点 **`-` 彻底删除**，再点 **`+`** 重新添加 `/Applications/VoiceInk.app`。 |
+| **录音无声，或合盖/锁屏后误调用 iPhone 麦克风** | 1. 确认 **Audio → Audio Input** 已锁定本机麦，并开启「禁止自动使用 iPhone 连续互通麦克风」与「严格仅用所选麦克风」；<br>2. 若麦克风授权异常，执行 `tccutil reset Microphone com.prakashjoshipax.VoiceInk` 后重启 App 重新允许。 |
+| **自己轻声说话、感冒或换耳机时偶尔被声纹锁误拦截** | 1. 在 **Audio → Voiceprint Lock** 点 **「追加样本」** 补录一段该状态/该麦克风下的语音（不破坏原始干净主声纹）；<br>2. 或开启 **「自动学习（办公室防污染模式）」**；<br>3. 必要时把阈值从 `0.38` 微调到 `0.35~0.36`（不建议低于 `0.34`）。 |
+| **旁边视频/同事声音太大，偶有串音漏过** | 1. 确保 **MossFormer2 抠图模型**已下载并启用；<br>2. M1–M5 Pro/Max 芯片可直接切到 **「始终开启」**（强抗同秒叠音）；<br>3. 可将声纹阈值微调至 `0.40~0.42`。 |
+| **下载 CAM++ v2 或 MossFormer2 模型很慢 / 超时** | 应用已默认走国内源 `hf-mirror.com`（8 路并发，MossFormer2 约 25 秒下完）并在失败时自动回退 `huggingface.co`。若开了全局代理反而变慢，可临时关闭代理或改用直连重试。 |
+| **不想用了，想恢复成安装前的旧版 VoiceInk** | 直接运行阶段 2A 生成的一键还原脚本：`~/Documents/VoiceInk-Backup-*/restore.sh`。 |
+
+---
+
+## 10. 关键改动文件索引（供开发者维护 / Upstream Rebase）
 
 独立插件目录 `VoiceInk/Features/VoiceprintLock/`：
 - `VoiceprintSpeakerModel.swift` — 3D-Speaker **CAM++ v2 CoreML** 国内源（`hf-mirror.com` + HF 兜底）下载器、加载/卸载、Kaldi Int16 缩放与 FBank CMN、变长 `0.4s–60s` 192 维声纹推理。
@@ -358,4 +374,4 @@ pgrep -fl "/Applications/VoiceInk.app/Contents/MacOS/VoiceInk"
 - `VoiceInk/App/MenuBar/MenuBarView.swift` — 顶部菜单栏一键热开关。
 - `VoiceInk/Features/Recording/Workflows/VoiceInkEngine.swift` — 仅在 `VoiceprintLockService.shared.isActive` 时挂载流式声纹门控。
 - `VoiceInk/Features/Recording/Workflows/TranscriptionPipeline.swift` — 始终执行离线 WAV 过滤（兼容 Cohere 中文 `.useBatchFallback`）+ 空文本跳过 AI 润色。
-- `VoiceInk/Features/Shortcuts/Coordination/ShortcutMonitor.swift` — 单修饰键（`Fn`）按住期间叠加任意键、`NX_SYSDEFINED` 媒体键（如 `Fn + F10`）或其他修饰键时无时限即时取消录音。
+- `VoiceInk/Features/Shortcuts/Coordination/ShortcutMonitor.swift` — 单修饰键（`Fn`）按住期间叠加任意键、`NX_SYSDEFINED` 媒体键（如 `Fn + F10`，纯 CoreGraphics `CGEventField` 线程安全解析，避免后台线程调用 `NSEvent(cgEvent:)` 崩溃）或其他修饰键时无时限即时取消录音。
