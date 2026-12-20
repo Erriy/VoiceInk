@@ -23,6 +23,8 @@ struct AudioSetupView: View {
                 }
             }
 
+            VoiceprintLockSettingsSection()
+
             SettingsSection("Recording Sounds") {
                 CustomSoundSettingsView()
             }

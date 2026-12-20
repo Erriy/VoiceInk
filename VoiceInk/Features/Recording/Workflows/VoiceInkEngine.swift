@@ -110,6 +110,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
     private var activeRecordingContextStore: RecordingContextSnapshotStore?
     private var activeRecordingContextTasks: [Task<Void, Never>] = []
     private var voiceInkRefinePreparationTask: Task<Void, Never>?
+    private var activeVoiceprintStreamingGate: VoiceprintStreamingGate?
 
     let recorder = Recorder()
     var recordedFile: URL? = nil
@@ -191,6 +192,8 @@ class VoiceInkEngine: NSObject, ObservableObject {
             let contextStore = activeRecordingContextStore
             let contextCaptureTasks = activeRecordingContextTasks
             let session = currentSession
+            let streamingVoiceprintGate = activeVoiceprintStreamingGate
+            activeVoiceprintStreamingGate = nil
             let transcriptionConfiguration = currentSessionTranscriptionConfiguration
                 ?? ModeRuntimeResolver.transcriptionConfiguration(transcriptionModelManager: transcriptionModelManager)
             let transcription = audioURL.map {
@@ -224,6 +227,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
                         audioURL: audioURL,
                         transcriptionConfiguration: transcriptionConfiguration,
                         session: session,
+                        voiceprintStreamingGate: streamingVoiceprintGate,
                         contextStore: contextStore,
                         contextCaptureTasks: contextCaptureTasks,
                         sendAfterPaste: sendAfterPaste
@@ -380,17 +384,27 @@ class VoiceInkEngine: NSObject, ObservableObject {
                                 )
 
                                 if let realCallback {
-                                    let droppedStartupChunks = realtimeAudioGate.activate(realCallback)
+                                    let effectiveCallback: (Data) -> Void
+                                    if let gate = VoiceprintLockService.shared.makeStreamingGate(emittingTo: realCallback) {
+                                        self.activeVoiceprintStreamingGate = gate
+                                        effectiveCallback = { gate.push($0) }
+                                    } else {
+                                        self.activeVoiceprintStreamingGate = nil
+                                        effectiveCallback = realCallback
+                                    }
+                                    let droppedStartupChunks = realtimeAudioGate.activate(effectiveCallback)
                                     if droppedStartupChunks > 0 {
                                         self.logger.warning(
                                             "Realtime startup audio gate dropped \(droppedStartupChunks, privacy: .public) chunks before streaming became active"
                                         )
                                     }
                                 } else {
+                                    self.activeVoiceprintStreamingGate = nil
                                     _ = realtimeAudioGate.reset()
                                     self.recorder.onAudioChunk = nil
                                 }
                             } else {
+                                self.activeVoiceprintStreamingGate = nil
                                 self.currentSession = nil
                                 self.currentSessionTranscriptionConfiguration = nil
                                 self.recorder.onAudioChunk = nil
@@ -588,6 +602,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
         audioURL: URL,
         transcriptionConfiguration: TranscriptionRuntimeConfiguration?,
         session: TranscriptionSession?,
+        voiceprintStreamingGate: VoiceprintStreamingGate? = nil,
         contextStore: RecordingContextSnapshotStore?,
         contextCaptureTasks: [Task<Void, Never>],
         sendAfterPaste: Bool
@@ -625,6 +640,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
                 ModeRuntimeResolver.transcriptionFormattingConfiguration()
             },
             session: session,
+            voiceprintStreamingGate: voiceprintStreamingGate,
             triggerWordModeSelection: { [weak self] text in
                 self?.selectTriggerWordModeIfNeeded(for: text)
             },
@@ -749,6 +765,8 @@ class VoiceInkEngine: NSObject, ObservableObject {
     }
 
     func resetRecordingSession() async {
+        activeVoiceprintStreamingGate?.cancel()
+        activeVoiceprintStreamingGate = nil
         cancelCurrentSession()
         activeRecordingStartID = nil
         activePipelineTranscriptionID = nil
@@ -778,6 +796,8 @@ class VoiceInkEngine: NSObject, ObservableObject {
     }
 
     private func finishActiveRecorderCancellation() async {
+        activeVoiceprintStreamingGate?.cancel()
+        activeVoiceprintStreamingGate = nil
         activeRecordingStartID = nil
         clearActiveRecordingContext()
         await recorder.stopRecording()

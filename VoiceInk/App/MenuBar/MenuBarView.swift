@@ -15,6 +15,7 @@ struct MenuBarView: View {
     @ObservedObject private var launchAtLoginManager = LaunchAtLoginManager.shared
     @ObservedObject private var modeManager = ModeManager.shared
     @ObservedObject var audioDeviceManager = AudioDeviceManager.shared
+    @ObservedObject private var voiceprintLock = VoiceprintLockService.shared
     @AppStorage(OnboardingSettings.completedV2Key) private var hasCompletedOnboardingV2 = false
 
     var body: some View {
@@ -105,6 +106,14 @@ struct MenuBarView: View {
                     Text("Audio Input")
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.caption)
+                }
+            }
+
+            if voiceprintLock.hasVoiceprint && voiceprintLock.isModelDownloaded {
+                Toggle("声纹锁（仅识别我的声音）", isOn: $voiceprintLock.isEnabled)
+            } else {
+                Button("声纹锁（去音频设置中开启…）") {
+                    showMainWindowAndNavigate(to: "Audio")
                 }
             }
 

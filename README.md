@@ -1,3 +1,71 @@
+> **⚠️ Unofficial Community Fork / 非官方修改版声明**
+>
+> 本仓库 [`Erriy/VoiceInk`](https://github.com/Erriy/VoiceInk) 是基于 [`Beingpax/VoiceInk`](https://github.com/Beingpax/VoiceInk)（GPL-3.0）的个人增强修改版，**与原作者无官方关联**。如果您认可原版 VoiceInk，欢迎前往 [tryvoiceink.com](https://tryvoiceink.com) 支持原作者。
+>
+> 🤖 **想让 AI 一键帮你自动备份、编译、安装并配置？直接把 [`AI_SETUP_GUIDE.md`](AI_SETUP_GUIDE.md) 交给 Claude Code / Cursor / Antigravity / Codex 即可自动完成！**
+
+## ✨ 本 Fork 新增特性（What's New）
+
+在完整保留原版 VoiceInk 全部功能与配置的前提下，新增了以下面向**开放式办公室 / 防误触发 / 省 AI 润色费用**的增强能力：
+
+1. **🎙️ 可选本地声纹锁插件（Voiceprint Lock，默认关闭）**
+   - **完全可开关、零侵入**：默认关闭，关闭时不加载模型、不占内存、100% 走原版流程；支持在 **Audio 设置页** 和 **顶部菜单栏** 一键热开关。
+   - **纯本地 CoreML 推理**：运行在 Apple Neural Engine 上，单秒音频推理耗时仅 **~5–7 ms**，无云端上传、零额外第三方依赖。
+   - **短句防切字 + 弱背景音拦截 + 混合录音掐头去尾**：
+     - 1~3 秒短口令（如「好的」「确认发送」）采用整段前景校验，不丢开头字；
+     - 低至 `-52 dBFS` 的小声手机外放/远处同事说话也会严格校验，纯静音直接拦截；
+     - 长录音支持双向滞回分段过滤，把前后与中间夹杂的旁人/外放人声精准静音，同时兼容 **Cohere Transcribe 2.0 中文批处理兜底**、Parakeet、Whisper 及云端转写模型。
+
+2. **🧠 办公室防污染多原型持续学习（默认关闭）**
+   - **不可变主声纹 + 最多 6 个子模板（LRU）**：最初录制的干净主声纹永远只读不被覆盖，支持跨麦克风（如 MacBook 麦 ↔ iPhone/耳机麦）与轻声状态。
+   - **6 重办公室防污染护栏**（开启「自动学习」时生效）：零旁人过滤块（`dropped == 0`）、有效人声 `≥ 3 秒`、近讲清晰（`RMS ≥ -32 dBFS`）、逐秒块得分 `≥ 0.55`、与不可变主声纹锁定 `0.58 ~ 0.82` 防漂移、30 秒冷却 + 上限 6 个。
+   - **手动追加样本 & 一键重置**：不开自动学习也可以在安静环境下点 **「追加样本」** 手动补充新麦克风/轻声模板；随时可点 **「清空学习记录」** 1 秒还原为纯主声纹。
+
+3. **📝 智能历史朗读文案库 & 从容录制体验**
+   - 自动从你的 VoiceInk 历史转写记录中优先筛选**中英混杂、带数字和语调变化**的真实发言（并自动拼接 2~3 条做智能组合），同时内置 5 套多场景高音素覆盖模板，随时「换一条」。
+   - 录制上限放宽至 **60 秒（主声纹）/ 45 秒（追加样本）**，正向计时，录满 6 秒 / 4 秒即可随时点 **「完成录制」**，不再赶时间。
+
+4. **⌨️ `Fn` 组合键与媒体键防误触发 + 空文本不调 AI 润色**
+   - 按住 `Fn`（或其他单修饰键快捷键）期间，只要再按下**任意普通键**、**系统媒体键**（`NX_SYSDEFINED`，如 `Fn + F10` 静音、`F11/F12` 音量、亮度等）或**叠加其他修饰键**（`Fn + Ctrl / Cmd`），无论按住多久（解除原版 1 秒窗口限制）都**瞬间取消录音**，不再误触发转写和调用 DeepSeek 等 AI 润色。
+   - 转写结果为空文本时自动跳过 AI 润色调用，避免白耗 API 费用。
+
+---
+
+## 📦 新增依赖与开源协议声明（Dependencies & Licenses）
+
+本仓库整体继续遵循 **GNU General Public License v3.0 ([LICENSE](LICENSE))**。完整第三方版权与许可文本见 **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)**：
+
+| 项目 / 模型 | 用途 | 协议 | 说明 |
+| :--- | :--- | :--- | :--- |
+| [Beingpax/VoiceInk](https://github.com/Beingpax/VoiceInk) | 上游主项目 | **GPL-3.0** | 保留全部原始版权与许可证 |
+| [jnikhil652/dscribe](https://github.com/jnikhil652/dscribe) | 参考改编 CoreML 声纹调用与 `VoiceGate` 滑窗门控逻辑 | **MIT** | `Copyright (c) 2026 Buildverse`，MIT 与 GPL-3.0 兼容 |
+| [FluidInference/speaker-diarization-coreml](https://huggingface.co/FluidInference/speaker-diarization-coreml)（基于 pyannote `community-1` / WeSpeaker） | 本地 CoreML 声纹提取模型（`FBank.mlmodelc` + `Embedding.mlmodelc`，约 15 MB） | **CC-BY-4.0** | **不打包进 Git 仓库**，仅在启用功能时于用户本机按需下载 |
+
+---
+
+## 📊 实测效果参考（Apple Silicon + Cohere Transcribe 2.0 + DeepSeek）
+
+| 测试场景 | 实测表现 |
+| :--- | :--- |
+| **推理耗时** | Apple Silicon CoreML / ANE 约 **5–7 ms / 秒音频**（10 秒录音总过滤耗时 < 0.08 秒，几乎无感） |
+| **本人正常/轻声/中英混杂/纯英文/换麦** | 相似度 **`0.49 ~ 0.73`**，稳定通过；2 字极短口令（「好的」）约 **`0.38`**，不丢字 |
+| **手机外放 / 旁人语音（含 -46 dB 小声外放）** | 相似度 **`-0.01 ~ 0.28`**，推荐阈值 **`0.35`** 下 100% 拦截 |
+| **夹心混音（外放 → 本人 → 外放，多段穿插）** | 精准掐头去尾并挖空中间外放，只输出本人说话内容 |
+| **`Fn + F10` / `Fn + 方向键` / `Fn + Ctrl` / 手抖 0.3s** | 100% 即时取消，零转写、零 AI 润色消耗，状态机不卡死 |
+
+---
+
+## 🚀 快速使用说明
+
+1. **自动编译安装（推荐）**：直接把 **[AI_SETUP_GUIDE.md](AI_SETUP_GUIDE.md)** 喂给你的 AI 助手自动完成备份、编译、模型预下载与安装；或参考原版 [BUILDING.md](BUILDING.md) 使用 Xcode 本地构建。
+2. **注册主声纹**：打开 VoiceInk → 左侧 **Audio** → **Voiceprint Lock (插件)** → 可点「选择 / 预览文案」挑历史语句或内置模板 → 点 **「录制我的声纹」** 自然朗读 ~15 秒后点「完成录制」。
+3. **随时开关**：在 **Audio 设置页** 或 **顶部菜单栏** 一键开启/关闭 **「声纹锁（仅识别我的声音）」**。
+4. **阈值与进阶**：默认阈值 **`0.35`** 适配大多数中英文场景（卡片底部会实时显示上次检测得分，方便按需拖动微调）；换麦克风或轻声场景可用 **「追加样本」** 或开启 **「自动学习（办公室防污染模式）」**，不满意随时一键 **「清空学习记录」**。
+
+---
+
+<!-- Original Upstream VoiceInk README below -->
+
 <div align="center">
   <img src="VoiceInk/Assets.xcassets/AppIcon.appiconset/256-mac.png" width="180" height="180" />
   <h1>VoiceInk</h1>

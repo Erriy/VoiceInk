@@ -55,6 +55,7 @@ class TranscriptionPipeline {
         transcriptionConfiguration: TranscriptionRuntimeConfiguration,
         formattingConfiguration resolveFormattingConfiguration: @escaping () -> TranscriptionFormattingConfiguration,
         session: TranscriptionSession?,
+        voiceprintStreamingGate: VoiceprintStreamingGate? = nil,
         triggerWordModeSelection: @escaping (String) -> String? = { _ in nil },
         enhancementConfiguration: @escaping () -> EnhancementRuntimeConfiguration?,
         vocabularyPreparation: RecordingVocabularyPreparation,
@@ -109,15 +110,62 @@ class TranscriptionPipeline {
             return
         }
 
+        // Optional Voiceprint Lock plugin pre-filter (completely bypassed when disabled).
+        var effectiveAudioURL = audioURL
+        var tempFilteredAudioURL: URL? = nil
+        defer {
+            if let tempFilteredAudioURL {
+                try? FileManager.default.removeItem(at: tempFilteredAudioURL)
+            }
+        }
+
+        if VoiceprintLockService.shared.isActive {
+            // 1. If a streaming gate ran during recording, finalize it first.
+            if let gate = voiceprintStreamingGate {
+                let summary = await Task.detached(priority: .userInitiated) {
+                    gate.finish()
+                }.value
+                VoiceprintLockService.shared.recordStreamingResult(
+                    allDropped: summary.allDropped,
+                    bestScore: summary.bestScore,
+                    keptVoiced: summary.keptVoiced,
+                    droppedVoiced: summary.droppedVoiced
+                )
+            }
+
+            // 2. ALWAYS run the offline WAV filter before transcribing — critical because Chinese/Japanese
+            //    streaming providers (like Cohere TranscribeCpp) finish via `.useBatchFallback` on `audioURL`!
+            //    This also enables consistent short-clip protection and office-safe auto-learning.
+            let filterResult = await VoiceprintLockService.shared.filterAudioFile(audioURL)
+            switch filterResult {
+            case .passOriginal:
+                break
+            case .filtered(let filteredURL, _, _, _):
+                effectiveAudioURL = filteredURL
+                tempFilteredAudioURL = filteredURL
+            case .rejected(let bestScore):
+                if VoiceprintLockService.shared.notifyWhenBlocked {
+                    NotificationManager.shared.showNotification(
+                        title: String(format: "声纹锁已拦截非本人声音 (%.2f)", bestScore),
+                        type: .info,
+                        duration: 2.5
+                    )
+                }
+                await finishCanceledTranscription()
+                await onDismiss()
+                return
+            }
+        }
+
         do {
             let transcriptionVocabulary = vocabularyPreparation.current
             let transcriptionStart = Date()
             var text: String
             if let session {
-                text = try await session.transcribe(audioURL: audioURL, vocabulary: transcriptionVocabulary)
+                text = try await session.transcribe(audioURL: effectiveAudioURL, vocabulary: transcriptionVocabulary)
             } else {
                 text = try await serviceRegistry.transcribe(
-                    audioURL: audioURL,
+                    audioURL: effectiveAudioURL,
                     model: model,
                     context: transcriptionConfiguration.requestContext.withVocabulary(transcriptionVocabulary)
                 )
@@ -186,8 +234,9 @@ class TranscriptionPipeline {
                 let savedThreshold = UserDefaults.standard.integer(forKey: "ShortEnhancementWordThreshold")
                 let shortEnhancementWordThreshold = savedThreshold > 0 ? savedThreshold : 3
                 let shouldSkipEnhancement =
-                    !shouldRespondInRecorder && isSkipShortEnhancementEnabled
-                    && WordCounter.count(in: text) <= shortEnhancementWordThreshold
+                    text.isEmpty
+                    || (!shouldRespondInRecorder && isSkipShortEnhancementEnabled
+                        && WordCounter.count(in: text) <= shortEnhancementWordThreshold)
 
                 if let enhancementService,
                     let resolvedEnhancementConfiguration,
