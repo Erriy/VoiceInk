@@ -82,6 +82,20 @@ struct AudioSetupView: View {
                 AudioInputChannelsView(deviceID: deviceID)
             }
         }
+
+        VStack(alignment: .leading, spacing: 2) {
+            Toggle("禁止自动使用 iPhone 连续互通麦克风", isOn: $audioDeviceManager.avoidContinuityMicrophone)
+            Text("合盖、锁屏或系统默认麦切换时，不自动调用附近 iPhone/iPad 的连续互通麦克风。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+
+        VStack(alignment: .leading, spacing: 2) {
+            Toggle("严格仅用所选麦克风（不可用时不自动切换）", isOn: $audioDeviceManager.strictSelectedMicrophoneOnly)
+            Text("指定麦克风或优先级列表不可用（如 MacBook 合盖）时直接提示，不回退到其他未选麦克风。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
     }
 
     private var refreshMicrophonesButton: some View {

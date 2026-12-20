@@ -3,38 +3,46 @@ import CoreML
 import Foundation
 import os
 
-/// On-device Core ML speaker embedding model (pyannote community-1 / WeSpeaker,
-/// Core ML conversion by Fluid Inference, CC-BY-4.0; integration adapted from MIT-licensed DScribe).
+/// On-device Core ML speaker embedding model:
+/// 3D-Speaker / FunASR CAM++ (`iic/speech_campplus_sv_zh-cn_16k-common`),
+/// Core ML v2 conversion by Fluid Inference (`FluidInference/campplus-coreml`).
 ///
-/// The model is downloaded on demand and loaded into memory ONLY when Voiceprint Lock is active.
+/// Key advantages:
+/// - Native flexible input length (0.4 s – 60 s, zero 10-second tiling distortion)
+/// - 192-dim L2-normalized embeddings, ~3.2 ms per inference on Apple Silicon
+/// - Downloaded on demand (~20 MB) and loaded into memory ONLY when Voiceprint Lock is active.
 enum VoiceprintSpeakerModel {
-    static let revision = "7eab74f3463c736418d0eb10296261ae581146c9"
-    private static let baseURL = "https://huggingface.co/FluidInference/speaker-diarization-coreml/resolve/\(revision)/"
+    static let modelID = "campplus-v2-f316edb"
+    static let embeddingDimension = 192
+    static let revision = "f316edbc70d9023a94aaf8965538aba4330dc28e"
+    private static let baseURL = "https://huggingface.co/FluidInference/campplus-coreml/resolve/\(revision)/"
     private static let files = [
-        "FBank.mlmodelc/analytics/coremldata.bin",
-        "FBank.mlmodelc/coremldata.bin",
-        "FBank.mlmodelc/metadata.json",
-        "FBank.mlmodelc/model.mil",
-        "FBank.mlmodelc/weights/weight.bin",
-        "Embedding.mlmodelc/analytics/coremldata.bin",
-        "Embedding.mlmodelc/coremldata.bin",
-        "Embedding.mlmodelc/metadata.json",
-        "Embedding.mlmodelc/model.mil",
-        "Embedding.mlmodelc/weights/weight.bin",
+        "CamPlusPreprocessor_v2.mlmodelc/analytics/coremldata.bin",
+        "CamPlusPreprocessor_v2.mlmodelc/coremldata.bin",
+        "CamPlusPreprocessor_v2.mlmodelc/metadata.json",
+        "CamPlusPreprocessor_v2.mlmodelc/model.mil",
+        "CamPlusPreprocessor_v2.mlmodelc/weights/weight.bin",
+        "CamPlusPlus_v2.mlmodelc/analytics/coremldata.bin",
+        "CamPlusPlus_v2.mlmodelc/coremldata.bin",
+        "CamPlusPlus_v2.mlmodelc/metadata.json",
+        "CamPlusPlus_v2.mlmodelc/model.mil",
+        "CamPlusPlus_v2.mlmodelc/weights/weight.bin",
     ]
 
     static let sampleRate = 16_000
+    private static let minSamples = 6_400     // 0.4 s (guarantees >= 32 fbank frames)
+    private static let maxSamples = 960_000   // 60.0 s (model upper bound)
 
     static var rootDirectory: URL {
         AppDirectories.downloads.appendingPathComponent("VoiceprintLock", isDirectory: true)
     }
 
     static var modelDirectory: URL {
-        rootDirectory.appendingPathComponent("speaker-7eab74f", isDirectory: true)
+        rootDirectory.appendingPathComponent(modelID, isDirectory: true)
     }
 
     private static let lock = NSLock()
-    private static var fbankModel: MLModel?
+    private static var preprocessorModel: MLModel?
     private static var embeddingModel: MLModel?
     private static let logger = Logger(subsystem: "com.prakashjoshipax.voiceink", category: "VoiceprintSpeakerModel")
 
@@ -76,18 +84,43 @@ enum VoiceprintSpeakerModel {
                     userInfo: [NSLocalizedDescriptionKey: "Invalid download URL for \(rel)"]
                 )
             }
-            let (tempFile, resp) = try await URLSession.shared.download(from: url)
-            if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                try? fm.removeItem(at: tempFile)
-                throw NSError(
+
+            // Retry up to 3 times on transient TLS / network hiccups.
+            var lastError: Error?
+            var downloaded = false
+            for attempt in 1...3 {
+                do {
+                    let (tempFile, resp) = try await URLSession.shared.download(from: url)
+                    if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                        try? fm.removeItem(at: tempFile)
+                        throw NSError(
+                            domain: "VoiceprintSpeakerModel",
+                            code: http.statusCode,
+                            userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode) while downloading \(rel)"]
+                        )
+                    }
+                    let dst = tmpDir.appendingPathComponent(rel)
+                    try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    if fm.fileExists(atPath: dst.path) {
+                        try fm.removeItem(at: dst)
+                    }
+                    try fm.moveItem(at: tempFile, to: dst)
+                    downloaded = true
+                    break
+                } catch {
+                    lastError = error
+                    if attempt < 3 {
+                        try? await Task.sleep(nanoseconds: UInt64(attempt) * 500_000_000)
+                    }
+                }
+            }
+            if !downloaded {
+                throw lastError ?? NSError(
                     domain: "VoiceprintSpeakerModel",
-                    code: http.statusCode,
-                    userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode) while downloading \(rel)"]
+                    code: 12,
+                    userInfo: [NSLocalizedDescriptionKey: "Failed to download \(rel)"]
                 )
             }
-            let dst = tmpDir.appendingPathComponent(rel)
-            try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try fm.moveItem(at: tempFile, to: dst)
             progress(Double(idx + 1) / Double(files.count))
         }
 
@@ -96,54 +129,49 @@ enum VoiceprintSpeakerModel {
             try fm.removeItem(at: modelDirectory)
         }
         try fm.moveItem(at: tmpDir, to: modelDirectory)
-        logger.notice("Voiceprint CoreML speaker model downloaded to \(modelDirectory.path, privacy: .public)")
-    }
-
-    static func deleteModel() {
-        unload()
-        try? FileManager.default.removeItem(at: modelDirectory)
+        logger.notice("CAM++ v2 CoreML speaker model downloaded to \(modelDirectory.path, privacy: .public)")
     }
 
     static func load() throws {
         lock.lock()
         defer { lock.unlock() }
-        if fbankModel != nil && embeddingModel != nil { return }
+        if preprocessorModel != nil && embeddingModel != nil { return }
 
         guard isDownloaded else {
             throw NSError(
                 domain: "VoiceprintSpeakerModel",
                 code: 11,
-                userInfo: [NSLocalizedDescriptionKey: "Speaker model is not downloaded"]
+                userInfo: [NSLocalizedDescriptionKey: "CAM++ v2 speaker model is not downloaded"]
             )
         }
 
-        let fbankCfg = MLModelConfiguration()
-        fbankCfg.computeUnits = .cpuOnly
-        let fbank = try MLModel(
-            contentsOf: modelDirectory.appendingPathComponent("FBank.mlmodelc"),
-            configuration: fbankCfg
+        let prepCfg = MLModelConfiguration()
+        prepCfg.computeUnits = .cpuOnly
+        let prep = try MLModel(
+            contentsOf: modelDirectory.appendingPathComponent("CamPlusPreprocessor_v2.mlmodelc"),
+            configuration: prepCfg
         )
 
         let embCfg = MLModelConfiguration()
-        embCfg.computeUnits = .all
+        embCfg.computeUnits = .cpuAndGPU
         let emb = try MLModel(
-            contentsOf: modelDirectory.appendingPathComponent("Embedding.mlmodelc"),
+            contentsOf: modelDirectory.appendingPathComponent("CamPlusPlus_v2.mlmodelc"),
             configuration: embCfg
         )
 
-        fbankModel = fbank
+        preprocessorModel = prep
         embeddingModel = emb
-        logger.notice("Voiceprint CoreML speaker model loaded")
+        logger.notice("CAM++ v2 CoreML speaker model loaded")
     }
 
     static func unload() {
         lock.lock()
-        fbankModel = nil
+        preprocessorModel = nil
         embeddingModel = nil
         lock.unlock()
     }
 
-    /// Computes an L2-normalized speaker embedding vector for 16 kHz mono Float32 samples in [-1, 1].
+    /// Computes an L2-normalized 192-dim speaker embedding vector for 16 kHz mono Float32 samples in [-1, 1].
     static func embed(_ samples: [Float]) throws -> [Float] {
         guard !samples.isEmpty else {
             throw NSError(
@@ -155,11 +183,11 @@ enum VoiceprintSpeakerModel {
         try load()
 
         lock.lock()
-        let fbank = fbankModel
+        let prep = preprocessorModel
         let emb = embeddingModel
         lock.unlock()
 
-        guard let fbank, let emb else {
+        guard let prep, let emb else {
             throw NSError(
                 domain: "VoiceprintSpeakerModel",
                 code: 2,
@@ -167,47 +195,85 @@ enum VoiceprintSpeakerModel {
             )
         }
 
-        // Fixed 10s (160,000 samples) input required by FBank.mlmodelc; tile shorter audio.
-        let targetCount = 160_000
-        var buf = [Float](repeating: 0, count: targetCount)
-        if samples.count >= targetCount {
-            buf.replaceSubrange(0..<targetCount, with: samples.suffix(targetCount))
-        } else {
-            var offset = 0
-            while offset < targetCount {
-                let n = min(samples.count, targetCount - offset)
-                buf.replaceSubrange(offset..<(offset + n), with: samples.prefix(n))
-                offset += n
+        // Clamp length natively to [0.4 s, 60.0 s] without 10-second tiling distortion.
+        let buf: [Float]
+        if samples.count < minSamples {
+            var padded = [Float](repeating: 0, count: minSamples)
+            var off = 0
+            while off < minSamples {
+                let n = min(samples.count, minSamples - off)
+                padded.replaceSubrange(off..<(off + n), with: samples.prefix(n))
+                off += n
             }
+            buf = padded
+        } else if samples.count > maxSamples {
+            buf = Array(samples.suffix(maxSamples))
+        } else {
+            buf = samples
         }
 
-        let audioArr = try MLMultiArray(shape: [1, 1, NSNumber(value: targetCount)], dataType: .float32)
-        let audioPtr = audioArr.dataPointer.assumingMemoryBound(to: Float.self)
+        // Kaldi fbank preprocessor expects Int16-scale float waveform (-32768 ... 32767).
+        let waveArr = try MLMultiArray(shape: [1, NSNumber(value: buf.count)], dataType: .float32)
+        let wPtr = waveArr.dataPointer.assumingMemoryBound(to: Float.self)
+        var scale: Float = 32768.0
         buf.withUnsafeBufferPointer { src in
             if let base = src.baseAddress {
-                audioPtr.update(from: base, count: targetCount)
+                vDSP_vsmul(base, 1, &scale, wPtr, 1, vDSP_Length(buf.count))
             }
         }
 
-        let fbankIn = try MLDictionaryFeatureProvider(dictionary: ["audio": MLFeatureValue(multiArray: audioArr)])
-        let fbankOut = try fbank.prediction(from: fbankIn)
-        guard let fbankFeatures = fbankOut.featureValue(for: "fbank_features")?.multiArrayValue else {
+        let prepIn = try MLDictionaryFeatureProvider(dictionary: ["waveform": MLFeatureValue(multiArray: waveArr)])
+        let prepOut = try prep.prediction(from: prepIn)
+        guard let featsRaw = prepOut.featureValue(for: "features")?.multiArrayValue else {
             throw NSError(
                 domain: "VoiceprintSpeakerModel",
                 code: 3,
-                userInfo: [NSLocalizedDescriptionKey: "Missing fbank_features output"]
+                userInfo: [NSLocalizedDescriptionKey: "Missing preprocessor features output"]
             )
         }
 
-        let weightsCount = 589
-        let weightsArr = try MLMultiArray(shape: [1, NSNumber(value: weightsCount)], dataType: .float32)
-        let wPtr = weightsArr.dataPointer.assumingMemoryBound(to: Float.self)
-        for i in 0..<weightsCount { wPtr[i] = 1.0 }
+        // Subtract per-utterance mean per mel band (80 bands) as required by 3D-Speaker / FunASR CAM++.
+        let shape = featsRaw.shape.map { $0.intValue }
+        let frameCount = shape.count == 3 ? shape[1] : shape[0]
+        let melCount = shape.count == 3 ? shape[2] : shape[1]
+        guard frameCount > 0, melCount > 0 else {
+            throw NSError(
+                domain: "VoiceprintSpeakerModel",
+                code: 5,
+                userInfo: [NSLocalizedDescriptionKey: "Empty fbank features"]
+            )
+        }
 
-        let embIn = try MLDictionaryFeatureProvider(dictionary: [
-            "fbank_features": MLFeatureValue(multiArray: fbankFeatures),
-            "weights": MLFeatureValue(multiArray: weightsArr),
-        ])
+        let normed = try MLMultiArray(
+            shape: [1, NSNumber(value: frameCount), NSNumber(value: melCount)],
+            dataType: .float32
+        )
+        let dst = normed.dataPointer.assumingMemoryBound(to: Float.self)
+        let src = featsRaw.dataPointer.assumingMemoryBound(to: Float.self)
+        let strides = featsRaw.strides.map { $0.intValue }
+        let sT = shape.count == 3 ? strides[1] : strides[0]
+        let sF = shape.count == 3 ? strides[2] : strides[1]
+
+        var means = [Float](repeating: 0, count: melCount)
+        for t in 0..<frameCount {
+            let srcRow = t * sT
+            let dstRow = t * melCount
+            for f in 0..<melCount {
+                let v = src[srcRow + f * sF]
+                dst[dstRow + f] = v
+                means[f] += v
+            }
+        }
+        let invT = 1.0 / Float(frameCount)
+        for f in 0..<melCount { means[f] *= invT }
+        for t in 0..<frameCount {
+            let dstRow = t * melCount
+            for f in 0..<melCount {
+                dst[dstRow + f] -= means[f]
+            }
+        }
+
+        let embIn = try MLDictionaryFeatureProvider(dictionary: ["feats": MLFeatureValue(multiArray: normed)])
         let embOut = try emb.prediction(from: embIn)
         guard let embArr = embOut.featureValue(for: "embedding")?.multiArrayValue else {
             throw NSError(

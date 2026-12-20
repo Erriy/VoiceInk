@@ -42,16 +42,16 @@ struct VoiceprintAutoLearnCandidate: Sendable {
     let maxExistingSimilarity: Float
     let minBlockScore: Float
     let meanVoicedDBFS: Float
-    let voicedBlockCount: Int
+    let voicedSeconds: Double
 }
 
 // MARK: - Filter Result
 
 enum VoiceprintFilterResult: Sendable {
-    /// Audio passed without modification (or plugin is inactive / silent audio).
+    /// Audio passed without modification (or plugin is inactive).
     case passOriginal(bestScore: Float?)
-    /// Mixed audio: non-owner blocks were silenced into a temporary WAV file.
-    case filtered(url: URL, bestScore: Float, keptBlocks: Int, droppedBlocks: Int)
+    /// Mixed audio: non-owner regions were attenuated via 50 ms energy-valley gating or MossFormer2 separation.
+    case filtered(url: URL, bestScore: Float, keptSeconds: Double, droppedSeconds: Double)
     /// Audio did not match enrolled speaker; caller should skip transcription & delivery.
     case rejected(bestScore: Float)
 }
@@ -59,12 +59,12 @@ enum VoiceprintFilterResult: Sendable {
 // MARK: - Streaming Audio Gate (Used ONLY when plugin is ON during streaming sessions)
 
 final class VoiceprintStreamingGate: @unchecked Sendable {
-    private static let blockSamples = 16_000        // 1.0 s at 16 kHz
+    private static let blockSamples = 8_000         // 0.5 s at 16 kHz (fine-grained streaming step)
     private static let blockBytes = blockSamples * 2
-    private static let contextSamples = 8_000       // 0.5 s previous context
-    private static let minClassifySamples = 4_800   // 0.3 s
+    private static let contextSamples = 16_000      // 1.0 s previous context -> 1.5 s total window
+    private static let minClassifySamples = 3_200   // 0.2 s
     private static let silenceDBFS: Float = -52.0
-    private static let hysteresisMargin: Float = 0.08
+    private static let hysteresisMargin: Float = 0.06
 
     private let references: [[Float]]
     private let threshold: Float
@@ -85,12 +85,12 @@ final class VoiceprintStreamingGate: @unchecked Sendable {
     private var bestScore: Float = -1.0
 
     init?(references: [[Float]], threshold: Float, emit: @escaping (Data) -> Void) {
-        let validRefs = references.filter { !$0.isEmpty }
+        let validRefs = references.filter { $0.count == VoiceprintSpeakerModel.embeddingDimension }
         guard VoiceprintSpeakerModel.isDownloaded, !validRefs.isEmpty else { return nil }
         do {
             try VoiceprintSpeakerModel.load()
         } catch {
-            logger.error("Failed to load speaker model for streaming gate: \(error.localizedDescription, privacy: .public)")
+            logger.error("Failed to load CAM++ v2 speaker model for streaming gate: \(error.localizedDescription, privacy: .public)")
             return nil
         }
         self.references = validRefs
@@ -127,7 +127,6 @@ final class VoiceprintStreamingGate: @unchecked Sendable {
 
         return queue.sync {
             drain(final: true)
-            // Reject whenever ZERO voiced blocks matched the enrolled speaker (including pure silence).
             let allDropped = keptVoicedCount == 0
             let best: Float? = (keptVoicedCount + droppedVoicedCount) > 0 ? bestScore : 0.0
             logger.notice(
@@ -167,7 +166,6 @@ final class VoiceprintStreamingGate: @unchecked Sendable {
         if isShortTail {
             keep = lastKept
         } else if rms < Self.silenceDBFS {
-            // Mute ultra-quiet floor (< -52 dBFS) so faint distant chatter never leaks to ASR.
             keep = false
             lastKept = false
             lastVoicedKept = false
@@ -206,45 +204,80 @@ final class VoiceprintStreamingGate: @unchecked Sendable {
 
 // MARK: - Main Toggleable Plugin Service
 
-/// Optional, user-toggleable Voiceprint Lock plugin with office-safe multi-prototype learning.
+/// Optional, user-toggleable Voiceprint Lock plugin powered by 3D-Speaker CAM++ v2 CoreML
+/// with fine-grained 0.5 s centered sliding-window DSP gating and office-safe multi-prototype learning.
 ///
 /// Design guarantees:
 /// - **Default OFF**: never alters recording or transcription unless explicitly enabled by the user.
-/// - **Auto-Learn Default OFF**: continuous learning is strictly opt-in and protected by 6 anti-pollution guardrails.
-/// - **Immutable Anchor**: your initial voiceprint is never modified; learned samples live in bounded sub-prototypes (max 6) and can be reset in 1 click.
+/// - **Lossless Passthrough for Pure Owner Speech**: untouched original WAV when no real non-owner speech exists.
+/// - **Smooth DSP Cuts**: 0.5 s centered window + 50 ms energy-valley adaptive padding + 20 ms cosine fade.
+/// - **Auto-Learn Default OFF**: protected by 6 anti-pollution guardrails and immutable anchor lock.
 /// - **Zero idle memory**: CoreML models are unloaded immediately when disabled.
 @MainActor
 final class VoiceprintLockService: ObservableObject {
     static let shared = VoiceprintLockService()
 
     enum EnrollmentKind {
-        case initial       // 15 s — replaces immutable anchor & clears sub-prototypes
-        case appendSample  // 8 s  — appends a clean sub-prototype (e.g. new mic / whisper)
+        case initial       // up to 60 s — replaces immutable anchor & clears sub-prototypes
+        case appendSample  // up to 45 s — appends a clean sub-prototype (e.g. new mic / whisper)
+    }
+
+    /// 3-way user-selectable mode for the on-device Metal GPU (MLX FP16) MossFormer2_SS_16K speech separator.
+    enum SeparationMode: String, CaseIterable, Identifiable {
+        case autoRescue = "autoRescue"
+        case alwaysOn = "alwaysOn"
+        case off = "off"
+
+        var id: String { rawValue }
+
+        var displayName: String {
+            switch self {
+            case .autoRescue:
+                return "智能混音挽救（默认推荐：安静 0 延迟，混音时自动抠图）"
+            case .alwaysOn:
+                return "始终开启（M1 Pro / M4 / M5 等高配推荐，强抗外放）"
+            case .off:
+                return "关闭（仅 CAM++ 声纹切分，Intel / 极致省电）"
+            }
+        }
+
+        var shortDescription: String {
+            switch self {
+            case .autoRescue:
+                return "【默认推荐】全机型通吃：平时安静说话直接跳过（0 毫秒延迟）；一旦检测到外放/旁人混音（≥1 秒）或声纹模糊，自动唤醒阿里 MossFormer2（Metal GPU FP16）把你的干净人声单独抠出再转文字。"
+            case .alwaysOn:
+                return "每次录音都先用阿里 MossFormer2（Metal GPU FP16）分离出你的独立干净音轨再识别，抗视频/手机/同事同秒重叠最稳（M4/M5 Pro 短句约 1.2 秒，M1 基础版约 3~4 秒，性能较弱建议选智能模式）。"
+            case .off:
+                return "不使用 MossFormer2；仅用 CAM++ v2 声纹锁按时间切分，零额外 GPU 占用。"
+            }
+        }
     }
 
     private enum Keys {
         static let isEnabled = "VoiceprintLock.isEnabled"
         static let isAutoLearnEnabled = "VoiceprintLock.isAutoLearnEnabled"
-        static let threshold = "VoiceprintLock.threshold"
+        static let threshold = "VoiceprintLock.threshold.camppV2"
         static let notifyWhenBlocked = "VoiceprintLock.notifyWhenBlocked"
+        static let separationMode = "VoiceprintLock.separationMode"
     }
 
-    static let defaultThreshold: Float = 0.35
+    /// Optimal threshold for CAM++ v2 CoreML (19-clip benchmark: own >= 0.43/0.59, other <= 0.35/0.26).
+    static let defaultThreshold: Float = 0.38
     static let initialEnrollmentDuration: TimeInterval = 60.0
     static let initialMinEarlyStopDuration: TimeInterval = 6.0
     static let appendEnrollmentDuration: TimeInterval = 45.0
     static let appendMinEarlyStopDuration: TimeInterval = 4.0
 
-    // Multi-prototype & 6 office anti-pollution guardrail constants
+    // Multi-prototype & 6 office anti-pollution guardrail constants (tuned for CAM++ v2)
     static let maxSubPrototypes = 6
-    static let autoLearnMinVoicedBlocks = 3             // Guardrail 2: >= 3.0 s voiced speech
+    static let autoLearnMinVoicedSeconds: Double = 3.0  // Guardrail 2: >= 3.0 s voiced speech
     static let autoLearnMinRMSDBFS: Float = -32.0       // Guardrail 3: clear close-mic loudness
-    static let autoLearnMinBlockScore: Float = 0.55     // Guardrail 4: EVERY 1s block >= 0.55 (no colleague interruption)
+    static let autoLearnMinBlockScore: Float = 0.52     // Guardrail 4: EVERY 0.5 s active block >= 0.52
     static let autoLearnMinAnchorSim: Float = 0.58      // Guardrail 5a: hard anchor floor (prevents drift)
-    static let autoLearnMaxAnchorSim: Float = 0.82      // Guardrail 5b: skip redundant near-identical clones
-    static let autoLearnMaxExistingSim: Float = 0.85    // Guardrail 5c: skip if already covered by a sub-prototype
+    static let autoLearnMaxAnchorSim: Float = 0.86      // Guardrail 5b: skip redundant near-identical clones
+    static let autoLearnMaxExistingSim: Float = 0.88    // Guardrail 5c: skip if already covered by a sub-prototype
     static let autoLearnCooldownSeconds: TimeInterval = 30.0
-    static let manualAppendMinAnchorSim: Float = 0.42   // Allows switching mics/headsets while blocking wrong speaker
+    static let manualAppendMinAnchorSim: Float = 0.45   // Allows switching mics/headsets while blocking wrong speaker
 
     private let logger = Logger(subsystem: "com.prakashjoshipax.voiceink", category: "VoiceprintLockService")
 
@@ -254,8 +287,21 @@ final class VoiceprintLockService: ObservableObject {
             UserDefaults.standard.set(isEnabled, forKey: Keys.isEnabled)
             if !isEnabled {
                 VoiceprintSpeakerModel.unload()
+                VoiceprintMossFormer2Model.unload()
             } else if isActive {
                 warmUpModelInBackground()
+            }
+        }
+    }
+
+    /// 3-way MossFormer2 Metal GPU speech separation mode. Defaults to `.off`.
+    @Published var separationMode: SeparationMode {
+        didSet {
+            UserDefaults.standard.set(separationMode.rawValue, forKey: Keys.separationMode)
+            if separationMode == .off {
+                VoiceprintMossFormer2Model.unload()
+            } else if isActive && isSeparationModelDownloaded {
+                warmUpSeparationModelInBackground()
             }
         }
     }
@@ -267,7 +313,7 @@ final class VoiceprintLockService: ObservableObject {
         }
     }
 
-    /// Cosine similarity threshold (0.20 ... 0.65). Default 0.35 tuned for Chinese/mixed short + long speech.
+    /// Cosine similarity threshold (0.20 ... 0.65). Default 0.38 tuned for CAM++ v2 CoreML.
     @Published var threshold: Float {
         didSet {
             let clamped = min(max(threshold, 0.20), 0.65)
@@ -287,7 +333,13 @@ final class VoiceprintLockService: ObservableObject {
 
     @Published private(set) var isModelDownloaded: Bool = false
     @Published private(set) var modelSizeBytes: Int64 = 0
+    @Published private(set) var isSeparationModelDownloaded: Bool = false
+    @Published private(set) var separationModelSizeBytes: Int64 = 0
+    @Published private(set) var isDownloadingSeparationModel: Bool = false
+    @Published private(set) var separationDownloadProgress: Double = 0
+    @Published private(set) var separationDownloadStatus: String = ""
     @Published private(set) var profile: VoiceprintProfile?
+    @Published private(set) var needsReEnrollmentForModelUpgrade: Bool = false
 
     // Enrollment UI state
     @Published private(set) var isDownloadingModel = false
@@ -313,7 +365,7 @@ final class VoiceprintLockService: ObservableObject {
     var hasVoiceprint: Bool { profile != nil }
     var subPrototypeCount: Int { profile?.prototypes.count ?? 0 }
 
-    /// True ONLY when the user explicitly turned the plugin ON, enrolled a voiceprint, and model is ready.
+    /// True ONLY when the user explicitly turned the plugin ON, enrolled a compatible voiceprint, and model is ready.
     var isActive: Bool {
         isEnabled && hasVoiceprint && isModelDownloaded
     }
@@ -342,26 +394,43 @@ final class VoiceprintLockService: ObservableObject {
         let savedAutoLearn = defaults.bool(forKey: Keys.isAutoLearnEnabled)
         let savedThreshold = (defaults.object(forKey: Keys.threshold) as? NSNumber)?.floatValue ?? Self.defaultThreshold
         let savedNotify = defaults.object(forKey: Keys.notifyWhenBlocked) as? Bool ?? true
+        let savedSepMode: SeparationMode
+        if let rawSep = defaults.string(forKey: Keys.separationMode),
+            let parsedSep = SeparationMode(rawValue: rawSep)
+        {
+            savedSepMode = parsedSep
+        } else {
+            // Default to `.autoRescue` (0 ms on clean speech, auto-triggers MossFormer2 on mixed audio).
+            savedSepMode = VoiceprintMossFormer2Model.isDownloaded ? .autoRescue : .off
+        }
 
         self.isEnabled = savedEnabled
         self.isAutoLearnEnabled = savedAutoLearn
         self.threshold = min(max(savedThreshold, 0.20), 0.65)
         self.notifyWhenBlocked = savedNotify
+        self.separationMode = savedSepMode
 
         refreshState()
 
-        // Safety: never keep switch ON if voiceprint or model is missing.
+        // Safety: never keep switch ON if compatible voiceprint or model is missing.
         if isEnabled && (!hasVoiceprint || !isModelDownloaded) {
             isEnabled = false
         } else if isActive {
             warmUpModelInBackground()
+            if separationMode != .off && isSeparationModelDownloaded {
+                warmUpSeparationModelInBackground()
+            }
         }
     }
 
     func refreshState() {
         isModelDownloaded = VoiceprintSpeakerModel.isDownloaded
         modelSizeBytes = VoiceprintSpeakerModel.diskSizeBytes
-        profile = Self.loadStoredProfile()
+        isSeparationModelDownloaded = VoiceprintMossFormer2Model.isDownloaded
+        separationModelSizeBytes = VoiceprintMossFormer2Model.diskSizeBytes
+        let loaded = Self.loadStoredProfileStatus()
+        profile = loaded.profile
+        needsReEnrollmentForModelUpgrade = loaded.isLegacyIncompatible
     }
 
     func warmUpModelInBackground() {
@@ -369,6 +438,52 @@ final class VoiceprintLockService: ObservableObject {
         Task.detached(priority: .utility) {
             try? VoiceprintSpeakerModel.load()
         }
+    }
+
+    func warmUpSeparationModelInBackground() {
+        guard isActive, separationMode != .off, isSeparationModelDownloaded else { return }
+        Task.detached(priority: .utility) {
+            try? VoiceprintMossFormer2Model.load()
+        }
+    }
+
+    func downloadSeparationModel() {
+        guard !isDownloadingSeparationModel else { return }
+        isDownloadingSeparationModel = true
+        separationDownloadProgress = 0
+        separationDownloadStatus = "准备下载 MossFormer2…"
+        errorMessage = nil
+
+        Task {
+            defer {
+                isDownloadingSeparationModel = false
+                refreshState()
+            }
+            do {
+                try await VoiceprintMossFormer2Model.downloadAndConvert { [weak self] prog, msg in
+                    Task { @MainActor in
+                        self?.separationDownloadProgress = prog
+                        self?.separationDownloadStatus = msg
+                    }
+                }
+                refreshState()
+                if separationMode == .off {
+                    separationMode = .autoRescue
+                }
+                warmUpSeparationModelInBackground()
+                statusMessage = "MossFormer2（Metal GPU FP16 · 112 MB）已就绪，已自动设为「智能混音挽救」！"
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func deleteSeparationModel() {
+        guard !isDownloadingSeparationModel else { return }
+        VoiceprintMossFormer2Model.deleteLocalModel()
+        separationMode = .off
+        refreshState()
+        statusMessage = "已清理本地 MossFormer2 模型缓存。"
     }
 
     // MARK: - Model Management
@@ -492,10 +607,11 @@ final class VoiceprintLockService: ObservableObject {
                 case .initial:
                     let newProfile = try await Self.enrollFromWavFile(tempURL)
                     profile = newProfile
+                    needsReEnrollmentForModelUpgrade = false
                     lastLearnSummary = nil
                     refreshState()
                     statusMessage = String(
-                        format: "主声纹注册成功（%.1f 秒，%d 个语音窗口）。你可以随时开关上方插件。",
+                        format: "CAM++ v2 主声纹注册成功（%.1f 秒，%d 个语音窗口）。你可以随时开关上方插件。",
                         newProfile.durationSeconds,
                         newProfile.windowCount
                     )
@@ -583,6 +699,7 @@ final class VoiceprintLockService: ObservableObject {
     func removeVoiceprint() {
         try? FileManager.default.removeItem(at: Self.voiceprintURL)
         profile = nil
+        needsReEnrollmentForModelUpgrade = false
         isEnabled = false
         lastFilterSummary = nil
         lastLearnSummary = nil
@@ -595,7 +712,6 @@ final class VoiceprintLockService: ObservableObject {
     private static func appendPrototype(_ proto: VoiceprintPrototype, into profile: inout VoiceprintProfile) {
         var list = profile.prototypes
         if list.count >= maxSubPrototypes {
-            // LRU eviction: drop the least-recently-used sub-prototype.
             if let oldestIdx = list.indices.min(by: { list[$0].lastUsedAt < list[$1].lastUsedAt }) {
                 list.remove(at: oldestIdx)
             }
@@ -628,13 +744,13 @@ final class VoiceprintLockService: ObservableObject {
             var start = 0
             while start + winSize <= samples.count {
                 let window = Array(samples[start..<(start + winSize)])
-                if VoiceprintSpeakerModel.rmsDBFS(window) >= -45.0 {
+                if VoiceprintSpeakerModel.rmsDBFS(window) >= -42.0 {
                     embeddings.append(try VoiceprintSpeakerModel.embed(window))
                 }
                 start += hopSize
             }
 
-            if embeddings.isEmpty, samples.count >= 24_000, VoiceprintSpeakerModel.rmsDBFS(samples) >= -45.0 {
+            if embeddings.isEmpty, samples.count >= 16_000, VoiceprintSpeakerModel.rmsDBFS(samples) >= -45.0 {
                 embeddings.append(try VoiceprintSpeakerModel.embed(samples))
             }
 
@@ -671,8 +787,8 @@ final class VoiceprintLockService: ObservableObject {
     static func enrollFromWavFile(_ wavURL: URL) async throws -> VoiceprintProfile {
         let extracted = try await extractMeanEmbeddingFromWavFile(wavURL, minWindows: 2)
         let profile = VoiceprintProfile(
-            version: 2,
-            model: "speaker-7eab74f",
+            version: 3,
+            model: VoiceprintSpeakerModel.modelID,
             createdAt: Date(),
             durationSeconds: extracted.durationSeconds,
             windowCount: extracted.windowCount,
@@ -683,17 +799,22 @@ final class VoiceprintLockService: ObservableObject {
         return profile
     }
 
-    private static func loadStoredProfile() -> VoiceprintProfile? {
-        guard let data = try? Data(contentsOf: voiceprintURL) else { return nil }
+    private static func loadStoredProfileStatus() -> (profile: VoiceprintProfile?, isLegacyIncompatible: Bool) {
+        guard let data = try? Data(contentsOf: voiceprintURL) else { return (nil, false) }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         guard let rec = try? decoder.decode(VoiceprintProfile.self, from: data),
-            (rec.version == 1 || rec.version == 2),
             !rec.embedding.isEmpty
         else {
-            return nil
+            return (nil, false)
         }
-        return rec
+        // Require exact CAM++ v2 192-dim model compatibility; prompt clean re-enrollment if upgrading from WeSpeaker.
+        guard rec.model == VoiceprintSpeakerModel.modelID,
+            rec.embedding.count == VoiceprintSpeakerModel.embeddingDimension
+        else {
+            return (nil, true)
+        }
+        return (rec, false)
     }
 
     // MARK: - Streaming Gate Factory (Returns nil when plugin is OFF)
@@ -709,13 +830,13 @@ final class VoiceprintLockService: ObservableObject {
             lastFilterSummary = "上次流式检测：已拦截非本人声音（最高分 \(s) < 阈值 \(String(format: "%.2f", threshold))）"
         } else if let best = bestScore {
             lastFilterSummary = String(
-                format: "上次流式检测：已通过（最高分 %.2f，保留 %d 块 / 过滤 %d 块）",
-                best, keptVoiced, droppedVoiced
+                format: "上次流式检测：已通过（最高分 %.2f，保留 %.1f 秒 / 过滤 %.1f 秒）",
+                best, Double(keptVoiced) * 0.5, Double(droppedVoiced) * 0.5
             )
         }
     }
 
-    // MARK: - Offline WAV Pre-Filter (Multi-Prototype + Office-Safe Auto-Learn)
+    // MARK: - Fine-Grained Offline WAV Pre-Filter (0.5 s Centered Window + 50 ms Boundary Tightening + Optional MossFormer2)
 
     /// Filters a recorded 16kHz mono WAV file before sending it to offline ASR.
     /// Immediately returns `.passOriginal` with zero work when the plugin is OFF.
@@ -725,26 +846,32 @@ final class VoiceprintLockService: ObservableObject {
         }
         let currentThreshold = threshold
         let shouldEvaluateAutoLearn = isAutoLearnEnabled && canAutoLearnNow()
+        let activeSeparationMode: SeparationMode =
+            (separationMode != .off && isSeparationModelDownloaded) ? separationMode : .off
         let anchor = currentProfile.embedding
         let subEmbeddings = currentProfile.prototypes.map(\.embedding)
         let subIDs = currentProfile.prototypes.map(\.id)
 
-        let outcome: (result: VoiceprintFilterResult, matchedSubID: UUID?, candidate: VoiceprintAutoLearnCandidate?) =
-            await Task.detached(priority: .userInitiated) {
-                do {
-                    return try Self.runOfflineFilter(
-                        audioURL: audioURL,
-                        anchor: anchor,
-                        subEmbeddings: subEmbeddings,
-                        subIDs: subIDs,
-                        threshold: currentThreshold,
-                        evaluateAutoLearn: shouldEvaluateAutoLearn
-                    )
-                } catch {
-                    // Fail-open on unexpected I/O or model error so dictation never permanently breaks.
-                    return (.passOriginal(bestScore: nil), nil, nil)
-                }
-            }.value
+        let outcome: (
+            result: VoiceprintFilterResult,
+            matchedSubID: UUID?,
+            candidate: VoiceprintAutoLearnCandidate?,
+            separationNote: String?
+        ) = await Task.detached(priority: .userInitiated) {
+            do {
+                return try Self.runOfflineFilter(
+                    audioURL: audioURL,
+                    anchor: anchor,
+                    subEmbeddings: subEmbeddings,
+                    subIDs: subIDs,
+                    threshold: currentThreshold,
+                    evaluateAutoLearn: shouldEvaluateAutoLearn,
+                    separationMode: activeSeparationMode
+                )
+            } catch {
+                return (.passOriginal(bestScore: nil), nil, nil, nil)
+            }
+        }.value
 
         if let matchedID = outcome.matchedSubID {
             touchPrototypeLastUsed(id: matchedID)
@@ -754,18 +881,22 @@ final class VoiceprintLockService: ObservableObject {
             applyAutoLearnCandidate(candidate)
         }
 
-        switch outcome.result {
-        case .passOriginal(let best):
-            if let best {
-                lastFilterSummary = String(format: "上次检测：通过（相似度 %.2f ≥ %.2f）", best, currentThreshold)
+        if let note = outcome.separationNote {
+            lastFilterSummary = note
+        } else {
+            switch outcome.result {
+            case .passOriginal(let best):
+                if let best {
+                    lastFilterSummary = String(format: "上次检测：原样透传（CAM++ 相似度 %.2f ≥ %.2f）", best, currentThreshold)
+                }
+            case .filtered(_, let best, let keptSec, let droppedSec):
+                lastFilterSummary = String(
+                    format: "上次检测：精细混音过滤（最高 %.2f，保留 %.1f 秒 / 柔化静音旁人 %.1f 秒）",
+                    best, keptSec, droppedSec
+                )
+            case .rejected(let best):
+                lastFilterSummary = String(format: "上次检测：已拦截非本人声音（最高 %.2f < %.2f）", best, currentThreshold)
             }
-        case .filtered(_, let best, let kept, let dropped):
-            lastFilterSummary = String(
-                format: "上次检测：已混合过滤（最高 %.2f，保留 %d 秒 / 静音旁人 %d 秒）",
-                best, kept, dropped
-            )
-        case .rejected(let best):
-            lastFilterSummary = String(format: "上次检测：已拦截非本人声音（最高 %.2f < %.2f）", best, currentThreshold)
         }
 
         return outcome.result
@@ -788,7 +919,6 @@ final class VoiceprintLockService: ObservableObject {
     private func applyAutoLearnCandidate(_ candidate: VoiceprintAutoLearnCandidate) {
         guard isAutoLearnEnabled, canAutoLearnNow(), var current = profile else { return }
 
-        // Final verification of anchor & novelty bounds (Guardrail 5)
         guard candidate.anchorSimilarity >= Self.autoLearnMinAnchorSim,
             candidate.anchorSimilarity <= Self.autoLearnMaxAnchorSim,
             candidate.maxExistingSimilarity <= Self.autoLearnMaxExistingSim
@@ -811,14 +941,14 @@ final class VoiceprintLockService: ObservableObject {
             profile = current
             lastAutoLearnAt = now
             lastLearnSummary = String(
-                format: "自动学习：已新增子模板（锚点相似度 %.2f · %d 秒清晰语音 · 当前 %d/%d）",
+                format: "自动学习：已新增子模板（锚点相似度 %.2f · %.1f 秒清晰语音 · 当前 %d/%d）",
                 candidate.anchorSimilarity,
-                candidate.voicedBlockCount,
+                candidate.voicedSeconds,
                 current.prototypes.count,
                 Self.maxSubPrototypes
             )
             logger.notice(
-                "Auto-learned voiceprint prototype anchorSim=\(candidate.anchorSimilarity, format: .fixed(precision: 3), privacy: .public) count=\(current.prototypes.count, privacy: .public)"
+                "Auto-learned CAM++ voiceprint prototype anchorSim=\(candidate.anchorSimilarity, format: .fixed(precision: 3), privacy: .public) count=\(current.prototypes.count, privacy: .public)"
             )
         } catch {
             logger.error("Failed to save auto-learned voiceprint prototype: \(error.localizedDescription, privacy: .public)")
@@ -846,26 +976,289 @@ final class VoiceprintLockService: ObservableObject {
         return (best, anchorScore, matchedSubID)
     }
 
+    /// Writes a smoothly gated WAV using adaptive 50 ms energy-valley boundary tightening
+    /// (30 ms – 150 ms soft padding) + 20 ms raised-cosine fade so adjacent non-owner syllables
+    /// at sandwich seams are trimmed without clipping the owner's consonants.
+    private nonisolated static func writeSmoothlyGatedWav(
+        pcmData: Data,
+        keptRanges: [Range<Int>]
+    ) throws -> URL {
+        var int16 = VoiceprintSpeakerModel.int16Samples(pcm16: pcmData)
+        let total = int16.count
+        guard total > 0 else {
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("voiceprint_gated_\(UUID().uuidString).wav")
+            try VoiceprintSpeakerModel.writeWavPCM16([], to: url)
+            return url
+        }
+
+        let minPadSamples = 480     // 30 ms minimum consonant protection
+        let subFrameSamples = 800   // 50 ms fine-grained boundary scan step (3 steps = 150 ms max)
+        let maxSteps = 3
+        let fadeSamples = 320       // 20 ms raised-cosine fade-in / fade-out (eliminates digital clicks)
+
+        func subFrameRMSDBFS(_ start: Int, _ end: Int) -> Float {
+            let s = max(0, start)
+            let e = min(total, end)
+            guard e > s else { return -120.0 }
+            var sumSq: Double = 0
+            for i in s..<e {
+                let v = Double(int16[i]) / 32768.0
+                sumSq += v * v
+            }
+            let rms = sqrt(sumSq / Double(e - s))
+            return rms > 1e-6 ? Float(20.0 * log10(rms)) : -120.0
+        }
+
+        // 1. Merge directly touching/overlapping kept blocks into contiguous owner speech spans first.
+        var rawSorted = keptRanges.map { (start: $0.lowerBound, end: $0.upperBound) }
+        rawSorted.sort { $0.start < $1.start }
+        var contiguous: [(start: Int, end: Int)] = []
+        for seg in rawSorted {
+            if let last = contiguous.last, seg.start <= last.end {
+                contiguous[contiguous.count - 1].end = max(last.end, seg.end)
+            } else {
+                contiguous.append(seg)
+            }
+        }
+
+        // 2. For each contiguous owner span, scan outward up to 150 ms in 50 ms steps and stop
+        //    at an energy valley / rising non-owner edge (+4.5 dB jump) to avoid pulling in bleed.
+        var expanded: [(start: Int, end: Int)] = []
+        for seg in contiguous {
+            // Left boundary scan (moving leftward away from seg.start)
+            var leftPad = minPadSamples
+            if seg.start > 0 {
+                let edgeDB = subFrameRMSDBFS(seg.start, min(seg.end, seg.start + subFrameSamples))
+                var prevDB = edgeDB
+                var bestPad = minPadSamples
+                var lowestDB: Float = Float.greatestFiniteMagnitude
+                for step in 1...maxSteps {
+                    let subEnd = seg.start - (step - 1) * subFrameSamples
+                    let subStart = max(0, seg.start - step * subFrameSamples)
+                    guard subEnd > subStart else { break }
+                    let db = subFrameRMSDBFS(subStart, subEnd)
+                    // If energy suddenly jumps upward (> +4.5 dB) moving away from owner speech,
+                    // an adjacent non-owner voice is active right outside our boundary -> stop!
+                    if step >= 2 && db > prevDB + 4.5 && db > -44.0 {
+                        break
+                    }
+                    if db < lowestDB {
+                        lowestDB = db
+                        bestPad = seg.start - subStart
+                    } else if db <= -48.0 {
+                        bestPad = seg.start - subStart
+                    }
+                    prevDB = db
+                }
+                leftPad = max(minPadSamples, bestPad)
+            }
+
+            // Right boundary scan (moving rightward away from seg.end)
+            var rightPad = minPadSamples
+            if seg.end < total {
+                let edgeDB = subFrameRMSDBFS(max(seg.start, seg.end - subFrameSamples), seg.end)
+                var prevDB = edgeDB
+                var bestPad = minPadSamples
+                var lowestDB: Float = Float.greatestFiniteMagnitude
+                for step in 1...maxSteps {
+                    let subStart = seg.end + (step - 1) * subFrameSamples
+                    let subEnd = min(total, seg.end + step * subFrameSamples)
+                    guard subEnd > subStart else { break }
+                    let db = subFrameRMSDBFS(subStart, subEnd)
+                    if step >= 2 && db > prevDB + 4.5 && db > -44.0 {
+                        break
+                    }
+                    if db < lowestDB {
+                        lowestDB = db
+                        bestPad = subEnd - seg.end
+                    } else if db <= -48.0 {
+                        bestPad = subEnd - seg.end
+                    }
+                    prevDB = db
+                }
+                rightPad = max(minPadSamples, bestPad)
+            }
+
+            expanded.append((max(0, seg.start - leftPad), min(total, seg.end + rightPad)))
+        }
+
+        // 3. Merge padded segments that now overlap.
+        var merged: [(start: Int, end: Int)] = []
+        for seg in expanded {
+            if let last = merged.last, seg.start <= last.end {
+                merged[merged.count - 1].end = max(last.end, seg.end)
+            } else {
+                merged.append(seg)
+            }
+        }
+
+        // Build smooth gain envelope [0.0 ... 1.0].
+        var mask = [Float](repeating: 0.0, count: total)
+        for seg in merged {
+            let segLen = seg.end - seg.start
+            guard segLen > 0 else { continue }
+            for i in seg.start..<seg.end { mask[i] = 1.0 }
+
+            // Raised-cosine fade-in if segment doesn't touch start of file.
+            if seg.start > 0 {
+                let fIn = min(fadeSamples, segLen / 2)
+                if fIn > 0 {
+                    for k in 0..<fIn {
+                        let phase = Float(k) / Float(fIn)
+                        mask[seg.start + k] = 0.5 * (1.0 - cosf(.pi * phase))
+                    }
+                }
+            }
+            // Raised-cosine fade-out if segment doesn't touch end of file.
+            if seg.end < total {
+                let fOut = min(fadeSamples, segLen / 2)
+                if fOut > 0 {
+                    for k in 0..<fOut {
+                        let phase = Float(k) / Float(fOut)
+                        mask[seg.end - 1 - k] = 0.5 * (1.0 - cosf(.pi * phase))
+                    }
+                }
+            }
+        }
+
+        for i in 0..<total {
+            let g = mask[i]
+            if g <= 0 {
+                int16[i] = 0
+            } else if g < 1 {
+                int16[i] = Int16(clamping: Int((Float(int16[i]) * g).rounded()))
+            }
+        }
+
+        let filteredURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voiceprint_gated_\(UUID().uuidString).wav")
+        try VoiceprintSpeakerModel.writeWavPCM16(int16, to: filteredURL)
+        return filteredURL
+    }
+
+    private nonisolated static func writePeakSafeWav(_ samples: [Float]) throws -> URL {
+        var maxAbs: Float = 0
+        for s in samples {
+            if s.isFinite {
+                let a = abs(s)
+                if a > maxAbs { maxAbs = a }
+            }
+        }
+        let scale: Float = maxAbs > 0.95 ? (0.95 / maxAbs) : 1.0
+        var pcm16 = [Int16](repeating: 0, count: samples.count)
+        for i in 0..<samples.count {
+            let v = samples[i].isFinite ? (samples[i] * scale) : 0
+            let clamped = min(max(v, -0.999), 0.999)
+            pcm16[i] = Int16(clamping: Int((clamped * 32767.0).rounded()))
+        }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voiceprint_sep_\(UUID().uuidString).wav")
+        try VoiceprintSpeakerModel.writeWavPCM16(pcm16, to: url)
+        return url
+    }
+
+    private nonisolated static func runMossFormer2Separation(
+        floats: [Float],
+        anchor: [Float],
+        subEmbeddings: [[Float]],
+        subIDs: [UUID],
+        threshold: Float,
+        rawScoreForNote: Float?,
+        modeLabel: String
+    ) throws -> (
+        result: VoiceprintFilterResult,
+        matchedSubID: UUID?,
+        candidate: VoiceprintAutoLearnCandidate?,
+        separationNote: String?
+    ) {
+        let (stem0, stem1, elapsedMs) = try VoiceprintMossFormer2Model.separate(samples16k: floats)
+        // Safety guard: reject non-finite numerical output so we fall back cleanly instead of blocking owner speech.
+        guard !stem0.contains(where: { !$0.isFinite }), !stem1.contains(where: { !$0.isFinite }) else {
+            throw NSError(
+                domain: "VoiceprintMossFormer2",
+                code: 30,
+                userInfo: [NSLocalizedDescriptionKey: "Non-finite output from MossFormer2"]
+            )
+        }
+        let emb0 = try VoiceprintSpeakerModel.embed(stem0)
+        let emb1 = try VoiceprintSpeakerModel.embed(stem1)
+        let match0 = bestSimilarity(for: emb0, anchor: anchor, subEmbeddings: subEmbeddings, subIDs: subIDs)
+        let match1 = bestSimilarity(for: emb1, anchor: anchor, subEmbeddings: subEmbeddings, subIDs: subIDs)
+
+        let pick0 = match0.bestScore >= match1.bestScore
+        let pickedStem = pick0 ? stem0 : stem1
+        let pickedMatch = pick0 ? match0 : match1
+        let otherScore = pick0 ? match1.bestScore : match0.bestScore
+
+        // Anti-regression guard: if raw audio already clearly passed (>= threshold + 0.15)
+        // yet separation mysteriously dropped below threshold, fall back to standard CAM++ gating.
+        if let raw = rawScoreForNote, raw >= threshold + 0.15, pickedMatch.bestScore < threshold {
+            throw NSError(
+                domain: "VoiceprintMossFormer2",
+                code: 31,
+                userInfo: [NSLocalizedDescriptionKey: "MossFormer2 score regressed below threshold; falling back"]
+            )
+        }
+
+        guard pickedMatch.bestScore >= threshold else {
+            let note = String(
+                format: "上次检测：AI 分离后拦截非本人声音（MossFormer2 %.0f ms · 双轨最高 %.2f < %.2f）",
+                elapsedMs, pickedMatch.bestScore, threshold
+            )
+            return (.rejected(bestScore: max(pickedMatch.bestScore, 0.0)), nil, nil, note)
+        }
+
+        let outURL = try writePeakSafeWav(pickedStem)
+        let durSec = Double(floats.count) / Double(VoiceprintSpeakerModel.sampleRate)
+        let note: String
+        if let raw = rawScoreForNote {
+            note = String(
+                format: "上次检测：%@（MossFormer2 %.0f ms · 声纹 %.2f → %.2f，背景轨 %.2f）",
+                modeLabel, elapsedMs, raw, pickedMatch.bestScore, otherScore
+            )
+        } else {
+            note = String(
+                format: "上次检测：%@（MossFormer2 %.0f ms · 本人轨 %.2f / 背景轨 %.2f）",
+                modeLabel, elapsedMs, pickedMatch.bestScore, otherScore
+            )
+        }
+        return (
+            .filtered(url: outURL, bestScore: pickedMatch.bestScore, keptSeconds: durSec, droppedSeconds: 0),
+            pickedMatch.matchedSubID,
+            nil,
+            note
+        )
+    }
+
     private nonisolated static func runOfflineFilter(
         audioURL: URL,
         anchor: [Float],
         subEmbeddings: [[Float]],
         subIDs: [UUID],
         threshold: Float,
-        evaluateAutoLearn: Bool
-    ) throws -> (result: VoiceprintFilterResult, matchedSubID: UUID?, candidate: VoiceprintAutoLearnCandidate?) {
+        evaluateAutoLearn: Bool,
+        separationMode: SeparationMode
+    ) throws -> (
+        result: VoiceprintFilterResult,
+        matchedSubID: UUID?,
+        candidate: VoiceprintAutoLearnCandidate?,
+        separationNote: String?
+    ) {
         let pcmData = try VoiceprintSpeakerModel.readWavPCM16Data(from: audioURL)
         let floats = VoiceprintSpeakerModel.floats(pcm16: pcmData)
-        guard floats.count >= 4_800 else {
-            return (.passOriginal(bestScore: nil), nil, nil)
+        guard floats.count >= 3_200 else {
+            return (.passOriginal(bestScore: nil), nil, nil, nil)
         }
 
-        let blockSamples = 16_000      // 1.0 s
-        let contextSamples = 8_000     // 0.5 s
-        let minClassifySamples = 4_800 // 0.3 s
+        let stepSamples = 8_000          // 0.5 s fine-grained step
+        let halfWindowSamples = 12_000   // 1.5 s centered window: [center - 0.75 s, center + 0.75 s]
+        let minClassifySamples = 3_200   // 0.2 s
         let activeSpeechDBFS: Float = -42.0   // Clear foreground speech
-        let classifyFloorDBFS: Float = -52.0  // Quiet phone / distant office chatter must STILL be verified!
-        let hysteresisMargin: Float = 0.08
+        let classifyFloorDBFS: Float = -52.0  // Quiet phone / distant office voices must still be verified
+        let hysteresisMargin: Float = 0.06
+        let autoRescueMinSuspiciousScore: Float = 0.22
+        let autoRescueCleanScoreFloor: Float = 0.62
 
         struct BlockRange {
             let start: Int
@@ -879,7 +1272,7 @@ final class VoiceprintLockService: ObservableObject {
         var blocks: [BlockRange] = []
         var offset = 0
         while offset < floats.count {
-            let end = min(offset + blockSamples, floats.count)
+            let end = min(offset + stepSamples, floats.count)
             let slice = Array(floats[offset..<end])
             let rms = VoiceprintSpeakerModel.rmsDBFS(slice)
             let isShortTail = slice.count < minClassifySamples
@@ -900,23 +1293,40 @@ final class VoiceprintLockService: ObservableObject {
 
         let classifiableIndices = blocks.enumerated().compactMap { $0.element.isClassifiable ? $0.offset : nil }
         guard !classifiableIndices.isEmpty else {
-            // Pure dead silence (< -52 dBFS): reject so nothing is sent to ASR or AI enhancement.
-            return (.rejected(bestScore: 0.0), nil, nil)
+            // Pure dead silence (< -52 dBFS): reject immediately without wasting GPU compute.
+            return (.rejected(bestScore: 0.0), nil, nil, nil)
+        }
+
+        // Mode: Always On — separate every non-silent recording with MossFormer2 MLX FP16 first!
+        if separationMode == .alwaysOn {
+            if let sep = try? runMossFormer2Separation(
+                floats: floats,
+                anchor: anchor,
+                subEmbeddings: subEmbeddings,
+                subIDs: subIDs,
+                threshold: threshold,
+                rawScoreForNote: nil,
+                modeLabel: "AI 全程抠人声"
+            ) {
+                return sep
+            }
         }
 
         let activeIndices = blocks.enumerated().compactMap { $0.element.isActiveSpeech ? $0.offset : nil }
 
-        // Short foreground utterances (1...3 loud blocks >= -42 dBFS, e.g. "好的，确认发送"):
-        // Evaluate only the active foreground span so quiet room noise tails never dilute short commands.
-        if !activeIndices.isEmpty && activeIndices.count <= 3 {
-            let firstStart = blocks[activeIndices.first!].start
-            let lastEnd = blocks[activeIndices.last!].end
-            let activeSlice = Array(floats[firstStart..<lastEnd])
+        // Short foreground utterances (<= 6 half-second active blocks = <= 3.0 s, e.g. "好的", "等一下先别发"):
+        // Evaluate whole active foreground span natively (no tiling!) so short commands never get clipped.
+        if !activeIndices.isEmpty && activeIndices.count <= 6 {
+            let firstIdx = activeIndices.first!
+            let lastIdx = activeIndices.last!
+            let activeSlice = Array(floats[blocks[firstIdx].start..<blocks[lastIdx].end])
             let emb = try VoiceprintSpeakerModel.embed(activeSlice)
             let match = bestSimilarity(for: emb, anchor: anchor, subEmbeddings: subEmbeddings, subIDs: subIDs)
+
             if match.bestScore >= threshold {
                 var candidate: VoiceprintAutoLearnCandidate? = nil
-                if evaluateAutoLearn, activeIndices.count >= autoLearnMinVoicedBlocks {
+                let activeSec = Double(activeIndices.count) * 0.5
+                if evaluateAutoLearn, activeSec >= autoLearnMinVoicedSeconds {
                     let meanRMS = activeIndices.reduce(Float(0)) { $0 + blocks[$1].rmsDBFS } / Float(activeIndices.count)
                     if meanRMS >= autoLearnMinRMSDBFS,
                         match.anchorScore >= autoLearnMinAnchorSim,
@@ -929,66 +1339,103 @@ final class VoiceprintLockService: ObservableObject {
                             maxExistingSimilarity: match.bestScore,
                             minBlockScore: match.bestScore,
                             meanVoicedDBFS: meanRMS,
-                            voicedBlockCount: activeIndices.count
+                            voicedSeconds: activeSec
                         )
                     }
                 }
-                // Check if any non-active faint blocks (-52...-42 dBFS) exist outside the active span;
-                // silence them if they don't match the owner so distant background chatter cannot leak.
-                let outsideFaintIndices = classifiableIndices.filter { $0 < activeIndices.first! || $0 > activeIndices.last! }
+
+                // Check for sustained faint non-owner audio (>= 2 consecutive blocks outside your speech)
+                // so a single 0.5 s room-noise edge never triggers unnecessary WAV rewriting!
+                let outsideFaint = classifiableIndices.filter { $0 < firstIdx || $0 > lastIdx }
                 var droppedOutside: [Int] = []
-                for idx in outsideFaintIndices {
-                    let slice = Array(floats[blocks[idx].start..<blocks[idx].end])
-                    let fEmb = try VoiceprintSpeakerModel.embed(slice)
+                for idx in outsideFaint {
+                    let center = (blocks[idx].start + blocks[idx].end) / 2
+                    let wStart = max(0, center - halfWindowSamples)
+                    let wEnd = min(floats.count, center + halfWindowSamples)
+                    let fEmb = try VoiceprintSpeakerModel.embed(Array(floats[wStart..<wEnd]))
                     let fMatch = bestSimilarity(for: fEmb, anchor: anchor, subEmbeddings: subEmbeddings, subIDs: subIDs)
                     if fMatch.bestScore < threshold {
                         droppedOutside.append(idx)
                     }
                 }
-                if droppedOutside.isEmpty {
-                    return (.passOriginal(bestScore: match.bestScore), match.matchedSubID, candidate)
+
+                let needsShortRescue =
+                    separationMode == .autoRescue
+                    && (droppedOutside.count >= 2 || match.bestScore < autoRescueCleanScoreFloor)
+                if needsShortRescue,
+                    let sep = try? runMossFormer2Separation(
+                        floats: floats,
+                        anchor: anchor,
+                        subEmbeddings: subEmbeddings,
+                        subIDs: subIDs,
+                        threshold: threshold,
+                        rawScoreForNote: match.bestScore,
+                        modeLabel: "AI 混音挽救"
+                    )
+                {
+                    return sep
                 }
-                var int16 = VoiceprintSpeakerModel.int16Samples(pcm16: pcmData)
-                for idx in droppedOutside {
-                    let safeEnd = min(blocks[idx].end, int16.count)
-                    for i in blocks[idx].start..<safeEnd { int16[i] = 0 }
+
+                if droppedOutside.count < 2 {
+                    return (.passOriginal(bestScore: match.bestScore), match.matchedSubID, candidate, nil)
                 }
-                let filteredURL = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("voiceprint_gated_\(UUID().uuidString).wav")
-                try VoiceprintSpeakerModel.writeWavPCM16(int16, to: filteredURL)
+
+                let keptRange = blocks[firstIdx].start..<blocks[lastIdx].end
+                let filteredURL = try writeSmoothlyGatedWav(pcmData: pcmData, keptRanges: [keptRange])
                 return (
-                    .filtered(url: filteredURL, bestScore: match.bestScore, keptBlocks: activeIndices.count, droppedBlocks: droppedOutside.count),
+                    .filtered(
+                        url: filteredURL,
+                        bestScore: match.bestScore,
+                        keptSeconds: Double(lastIdx - firstIdx + 1) * 0.5,
+                        droppedSeconds: Double(droppedOutside.count) * 0.5
+                    ),
                     match.matchedSubID,
+                    nil,
                     nil
                 )
             } else {
-                return (.rejected(bestScore: match.bestScore), nil, nil)
+                // Auto Rescue recall: if a loud video/colleague buried the owner's voice into [0.22, threshold),
+                // give MossFormer2 one chance to extract the owner cleanly before rejecting!
+                if separationMode == .autoRescue,
+                    match.bestScore >= autoRescueMinSuspiciousScore,
+                    let sep = try? runMossFormer2Separation(
+                        floats: floats,
+                        anchor: anchor,
+                        subEmbeddings: subEmbeddings,
+                        subIDs: subIDs,
+                        threshold: threshold,
+                        rawScoreForNote: match.bestScore,
+                        modeLabel: "AI 强混音挽救"
+                    )
+                {
+                    return sep
+                }
+                return (.rejected(bestScore: match.bestScore), nil, nil, nil)
             }
         }
 
-        // Long recordings (> 3 active blocks) OR faint-only recordings (only -52...-42 dBFS blocks,
-        // such as quiet phone playback or distant office voices): verify EVERY classifiable block!
+        // Long recordings (> 3.0 s active speech) OR faint-only recordings (-52 ... -42 dBFS):
+        // Score every 0.5 s block using its centered 1.5 s window [center - 0.75 s, center + 0.75 s].
         var blockScores = [Float?](repeating: nil, count: blocks.count)
         var keepBlock = [Bool](repeating: false, count: blocks.count)
-        var prevTail: [Float] = []
         var lastKept = false
         var lastVoicedKept = false
         var bestScore: Float = -1.0
         var bestMatchedSubID: UUID? = nil
 
         for (idx, blk) in blocks.enumerated() {
-            let slice = Array(floats[blk.start..<blk.end])
             let keep: Bool
             if blk.isShortTail {
                 keep = lastKept
             } else if !blk.isClassifiable {
-                // Silence dead floor (< -52 dBFS)
                 keep = false
                 lastKept = false
                 lastVoicedKept = false
             } else {
-                let ctx = prevTail + slice
-                let emb = try VoiceprintSpeakerModel.embed(ctx)
+                let center = (blk.start + blk.end) / 2
+                let wStart = max(0, center - halfWindowSamples)
+                let wEnd = min(floats.count, center + halfWindowSamples)
+                let emb = try VoiceprintSpeakerModel.embed(Array(floats[wStart..<wEnd]))
                 let match = bestSimilarity(for: emb, anchor: anchor, subEmbeddings: subEmbeddings, subIDs: subIDs)
                 blockScores[idx] = match.bestScore
                 if match.bestScore > bestScore {
@@ -1001,16 +1448,10 @@ final class VoiceprintLockService: ObservableObject {
                 lastKept = keep
             }
             keepBlock[idx] = keep
-
-            if slice.count >= contextSamples {
-                prevTail = Array(slice.suffix(contextSamples))
-            } else {
-                prevTail = Array((prevTail + slice).suffix(contextSamples))
-            }
         }
 
-        // Backward lookahead: rescue a borderline sentence-start block (>= threshold - margin)
-        // when the immediately following classifiable block strongly matches the enrolled speaker.
+        // Bidirectional lookahead: rescue a borderline 0.5 s block (>= threshold - margin)
+        // immediately before a confirmed owner block.
         if blocks.count >= 2 {
             for idx in stride(from: blocks.count - 2, through: 0, by: -1) {
                 if !keepBlock[idx],
@@ -1025,36 +1466,105 @@ final class VoiceprintLockService: ObservableObject {
             }
         }
 
-        var keptVoiced = 0
-        var droppedVoiced = 0
+        var keptClassifiable = 0
+        var droppedClassifiable = 0
+        var droppedActiveCount = 0
+        var maxConsecutiveDroppedFaint = 0
+        var curConsecutiveDroppedFaint = 0
         var minActiveScore: Float = 1.0
         var sumActiveRMS: Float = 0
-        for (idx, blk) in blocks.enumerated() where blk.isClassifiable {
-            if keepBlock[idx] { keptVoiced += 1 } else { droppedVoiced += 1 }
-            if blk.isActiveSpeech {
-                if let s = blockScores[idx], s < minActiveScore { minActiveScore = s }
-                sumActiveRMS += blk.rmsDBFS
+
+        for (idx, blk) in blocks.enumerated() {
+            if blk.isClassifiable {
+                if keepBlock[idx] {
+                    keptClassifiable += 1
+                    curConsecutiveDroppedFaint = 0
+                } else {
+                    droppedClassifiable += 1
+                    if blk.isActiveSpeech {
+                        droppedActiveCount += 1
+                        curConsecutiveDroppedFaint = 0
+                    } else {
+                        curConsecutiveDroppedFaint += 1
+                        if curConsecutiveDroppedFaint > maxConsecutiveDroppedFaint {
+                            maxConsecutiveDroppedFaint = curConsecutiveDroppedFaint
+                        }
+                    }
+                }
+                if blk.isActiveSpeech {
+                    if let s = blockScores[idx], s < minActiveScore { minActiveScore = s }
+                    sumActiveRMS += blk.rmsDBFS
+                }
+            } else {
+                curConsecutiveDroppedFaint = 0
             }
         }
 
-        if keptVoiced == 0 {
-            return (.rejected(bestScore: max(bestScore, 0.0)), nil, nil)
+        if keptClassifiable == 0 {
+            // Auto Rescue recall: if raw audio showed borderline owner presence (>= 0.22) buried under loud noise,
+            // try MossFormer2 separation before rejecting; pure other speech (< 0.22) still rejects in 0 ms!
+            if separationMode == .autoRescue,
+                bestScore >= autoRescueMinSuspiciousScore,
+                let sep = try? runMossFormer2Separation(
+                    floats: floats,
+                    anchor: anchor,
+                    subEmbeddings: subEmbeddings,
+                    subIDs: subIDs,
+                    threshold: threshold,
+                    rawScoreForNote: bestScore,
+                    modeLabel: "AI 强混音挽救"
+                )
+            {
+                return sep
+            }
+            return (.rejected(bestScore: max(bestScore, 0.0)), nil, nil, nil)
         }
 
-        if droppedVoiced == 0 {
-            // Evaluate 6 office anti-pollution guardrails for continuous learning ONLY on 100% clean clips!
+        let hasRealNonOwnerAudio = droppedActiveCount > 0 || maxConsecutiveDroppedFaint >= 2
+
+        // Auto Rescue trigger: require sustained non-owner presence (>= 2 dropped active blocks = >= 1.0 s,
+        // or >= 2 consecutive dropped faint blocks) OR low overall/median confidence (ignoring a single
+        // 0.5 s breath/filler dip on an otherwise clean monologue!).
+        var activeBlockScores: [Float] = []
+        activeBlockScores.reserveCapacity(activeIndices.count)
+        for idx in activeIndices {
+            if let s = blockScores[idx] { activeBlockScores.append(s) }
+        }
+        activeBlockScores.sort()
+        let medianActiveScore: Float = activeBlockScores.isEmpty ? 1.0 : activeBlockScores[activeBlockScores.count / 2]
+        let hasSustainedNonOwnerOverlap = droppedActiveCount >= 2 || maxConsecutiveDroppedFaint >= 2
+        let isAmbiguousOverlap = !activeBlockScores.isEmpty && (medianActiveScore < 0.52 || bestScore < autoRescueCleanScoreFloor)
+
+        if separationMode == .autoRescue && (hasSustainedNonOwnerOverlap || isAmbiguousOverlap) {
+            if let sep = try? runMossFormer2Separation(
+                floats: floats,
+                anchor: anchor,
+                subEmbeddings: subEmbeddings,
+                subIDs: subIDs,
+                threshold: threshold,
+                rawScoreForNote: min(bestScore, medianActiveScore),
+                modeLabel: "AI 混音挽救"
+            ) {
+                return sep
+            }
+        }
+
+        // Pure-owner lossless passthrough:
+        // If ZERO loud non-owner blocks (>= -42 dBFS) were dropped AND there is no sustained quiet
+        // background speech (>= 2 consecutive dropped faint blocks), pass the 100% untouched original WAV!
+        if !hasRealNonOwnerAudio {
             var candidate: VoiceprintAutoLearnCandidate? = nil
+            let activeSec = Double(activeIndices.count) * 0.5
             if evaluateAutoLearn,
+                droppedClassifiable == 0,
                 !activeIndices.isEmpty,
-                activeIndices.count >= autoLearnMinVoicedBlocks
+                activeSec >= autoLearnMinVoicedSeconds
             {
                 let meanRMS = sumActiveRMS / Float(activeIndices.count)
                 if meanRMS >= autoLearnMinRMSDBFS,
                     minActiveScore >= autoLearnMinBlockScore
                 {
-                    let firstStart = blocks[activeIndices.first!].start
-                    let lastEnd = blocks[activeIndices.last!].end
-                    let cleanSpan = Array(floats[firstStart..<lastEnd])
+                    let cleanSpan = Array(floats[blocks[activeIndices.first!].start..<blocks[activeIndices.last!].end])
                     let spanEmb = try VoiceprintSpeakerModel.embed(cleanSpan)
                     let spanMatch = bestSimilarity(for: spanEmb, anchor: anchor, subEmbeddings: subEmbeddings, subIDs: subIDs)
                     if spanMatch.anchorScore >= autoLearnMinAnchorSim,
@@ -1067,29 +1577,28 @@ final class VoiceprintLockService: ObservableObject {
                             maxExistingSimilarity: spanMatch.bestScore,
                             minBlockScore: minActiveScore,
                             meanVoicedDBFS: meanRMS,
-                            voicedBlockCount: activeIndices.count
+                            voicedSeconds: activeSec
                         )
                     }
                 }
             }
-            return (.passOriginal(bestScore: bestScore), bestMatchedSubID, candidate)
+            return (.passOriginal(bestScore: bestScore), bestMatchedSubID, candidate, nil)
         }
 
-        // Mixed recording (or quiet non-owner tail): silence only non-kept blocks.
-        var int16 = VoiceprintSpeakerModel.int16Samples(pcm16: pcmData)
-        for (idx, blk) in blocks.enumerated() where !keepBlock[idx] {
-            let safeEnd = min(blk.end, int16.count)
-            for i in blk.start..<safeEnd {
-                int16[i] = 0
-            }
+        // Mixed recording (when MossFormer2 is off or unavailable): build smooth 50 ms boundary-tightened WAV!
+        let keptRanges = blocks.enumerated().compactMap { idx, blk in
+            keepBlock[idx] ? (blk.start..<blk.end) : nil
         }
-
-        let filteredURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("voiceprint_gated_\(UUID().uuidString).wav")
-        try VoiceprintSpeakerModel.writeWavPCM16(int16, to: filteredURL)
+        let filteredURL = try writeSmoothlyGatedWav(pcmData: pcmData, keptRanges: keptRanges)
         return (
-            .filtered(url: filteredURL, bestScore: bestScore, keptBlocks: keptVoiced, droppedBlocks: droppedVoiced),
+            .filtered(
+                url: filteredURL,
+                bestScore: bestScore,
+                keptSeconds: Double(keptClassifiable) * 0.5,
+                droppedSeconds: Double(droppedClassifiable) * 0.5
+            ),
             bestMatchedSubID,
+            nil,
             nil
         )
     }

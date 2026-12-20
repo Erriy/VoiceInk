@@ -25,6 +25,18 @@ class AudioDeviceManager: ObservableObject {
     @Published var prioritizedDevices: [PrioritizedDevice] = []
     @Published private(set) var inputChannelsByDevice: [AudioDeviceID: [AudioInputChannel]] = [:]
     @Published private(set) var inputChannelsByDeviceUID: [String: [UInt32]] = UserDefaults.standard.audioInputChannelsByDeviceUID
+    @Published var avoidContinuityMicrophone: Bool = UserDefaults.standard.bool(forKey: "VoiceInk.avoidContinuityMicrophone") {
+        didSet {
+            UserDefaults.standard.set(avoidContinuityMicrophone, forKey: "VoiceInk.avoidContinuityMicrophone")
+            notifyDeviceChange()
+        }
+    }
+    @Published var strictSelectedMicrophoneOnly: Bool = UserDefaults.standard.bool(forKey: "VoiceInk.strictSelectedMicrophoneOnly") {
+        didSet {
+            UserDefaults.standard.set(strictSelectedMicrophoneOnly, forKey: "VoiceInk.strictSelectedMicrophoneOnly")
+            notifyDeviceChange()
+        }
+    }
 
     @Published var recordingDeviceSession = RecordingDeviceSession()
     var clamshellStateMonitor: ClamshellStateMonitor?
@@ -117,6 +129,11 @@ class AudioDeviceManager: ObservableObject {
     }
 
     private func fallbackToDefaultDevice() {
+        if strictSelectedMicrophoneOnly && inputMode != .systemDefault {
+            selectedDeviceID = nil
+            notifyDeviceChange()
+            return
+        }
         guard let newDeviceID = findBestAvailableDevice() else {
             logger.error("No input devices available!")
             selectedDeviceID = nil
@@ -667,6 +684,27 @@ class AudioDeviceManager: ObservableObject {
             return false
         }
         return uid == "BuiltInMicrophoneDevice"
+    }
+
+    /// Detects iPhone / iPad Continuity Capture microphones (wireless 'ccwl' or wired 'ccwd')
+    /// so VoiceInk never hijacks the user's phone mic when the MacBook lid closes.
+    func isContinuityMicrophone(_ deviceID: AudioDeviceID) -> Bool {
+        if let transport = getUInt32DeviceProperty(
+            deviceID: deviceID,
+            selector: kAudioDevicePropertyTransportType
+        ) {
+            let continuityWireless: UInt32 = 0x6363_776c  // 'ccwl'
+            let continuityWired: UInt32 = 0x6363_7764     // 'ccwd'
+            if transport == continuityWireless || transport == continuityWired {
+                return true
+            }
+        }
+        if let modelUID = getDeviceModelUID(deviceID: deviceID)?.lowercased(),
+            modelUID.contains("iphone") || modelUID.contains("ipad")
+        {
+            return true
+        }
+        return false
     }
 
     func notifyDeviceChange() {

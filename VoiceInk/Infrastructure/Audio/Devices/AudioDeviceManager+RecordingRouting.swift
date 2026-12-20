@@ -54,17 +54,31 @@ extension AudioDeviceManager {
     func resolveCurrentRecordingDevice(
         excluding excludedDeviceID: AudioDeviceID? = nil
     ) -> RecordingDeviceResolution {
-        let preferredCandidates = preferredRecordingDeviceIDs()
+        let rawPreferred = preferredRecordingDeviceIDs()
+        let preferredCandidates = rawPreferred.filter { deviceID in
+            if avoidContinuityMicrophone && inputMode == .systemDefault && isContinuityMicrophone(deviceID) {
+                return false
+            }
+            return true
+        }
         let preferredAvailableDevice = preferredCandidates.first(where: isOperationalInputDevice)
-        let internalMicrophoneBlockedByClosedLid = isClamshellClosed
-            && preferredAvailableDevice.map(isInternalMicrophone) == true
+
+        let fallbackCandidates: [AudioDeviceID] =
+            (strictSelectedMicrophoneOnly && inputMode != .systemDefault)
+            ? []
+            : fallbackRecordingDeviceIDs()
 
         var seen = Set<AudioDeviceID>()
-        let candidates = (preferredCandidates + fallbackRecordingDeviceIDs()).filter { deviceID in
+        let candidates = (preferredCandidates + fallbackCandidates).filter { deviceID in
             guard deviceID != excludedDeviceID else { return false }
             return seen.insert(deviceID).inserted
         }
         let resolvedDeviceID = candidates.first(where: isDeviceUsableForRecording)
+
+        let hasInternalMic = availableDevices.contains { isInternalMicrophone($0.id) }
+        let internalMicrophoneBlockedByClosedLid = isClamshellClosed
+            && (preferredAvailableDevice.map(isInternalMicrophone) == true
+                || (resolvedDeviceID == nil && hasInternalMic))
 
         return RecordingDeviceResolution(
             deviceID: resolvedDeviceID,
@@ -105,8 +119,11 @@ extension AudioDeviceManager {
     }
 
     private func fallbackRecordingDeviceIDs() -> [AudioDeviceID] {
-        let internalMicrophones = availableDevices.filter { isInternalMicrophone($0.id) }.map { $0.id }
-        let otherInputs = availableDevices.filter { !isInternalMicrophone($0.id) }.map { $0.id }
+        let allowed = availableDevices.filter { device in
+            !(avoidContinuityMicrophone && isContinuityMicrophone(device.id))
+        }
+        let internalMicrophones = allowed.filter { isInternalMicrophone($0.id) }.map { $0.id }
+        let otherInputs = allowed.filter { !isInternalMicrophone($0.id) }.map { $0.id }
         return isClamshellClosed ? otherInputs + internalMicrophones : internalMicrophones + otherInputs
     }
 

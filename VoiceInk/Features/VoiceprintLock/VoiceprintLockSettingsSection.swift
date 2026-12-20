@@ -34,7 +34,7 @@ struct VoiceprintLockSettingsSection: View {
 
     var body: some View {
         SettingsSection(
-            footer: "可选插件（默认关闭）。开启后会在转写前用本地 CoreML 声纹模型校验说话人；关闭时不占内存且完全恢复原版流程。多原型库始终锁死你的初始主声纹，不会因持续学习发生漂移。"
+            footer: "可选插件（默认关闭）。采用 3D-Speaker CAM++ v2 CoreML 声纹引擎（~20 MB，~3.2ms/块）+ 可选阿里 MossFormer2 Metal GPU 人声抠图（~112 MB FP16）；纯本人录音原样透传零损耗，关闭时不占内存且完全恢复原版流程。"
         ) {
             // 1. Master ON/OFF toggle
             HStack(spacing: 12) {
@@ -157,6 +157,12 @@ struct VoiceprintLockSettingsSection: View {
                     .frame(height: 6)
                 }
 
+                if service.needsReEnrollmentForModelUpgrade && !service.isEnrolling {
+                    Text("已升级为更精准的 CAM++ v2 CoreML 声纹引擎（速度翻倍、中英文区分度大幅提升），请点击「录制我的声纹」重新注册一次主声纹即可开启。")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+
                 if let msg = service.statusMessage {
                     Text(msg)
                         .font(.caption)
@@ -169,11 +175,64 @@ struct VoiceprintLockSettingsSection: View {
                 }
             }
 
-            // 3. Office-safe continuous auto-learning switch (Default OFF)
+            // 3. AI Speech Separation (MossFormer2 Metal GPU FP16) — 3-way mode
+            VStack(alignment: .leading, spacing: 8) {
+                SettingsPicker(
+                    "AI 人声抠图（MossFormer2 · Metal GPU）",
+                    selection: $service.separationMode,
+                    options: VoiceprintLockService.SeparationMode.allCases,
+                    title: { $0.displayName }
+                )
+                .disabled(!service.hasVoiceprint || !service.isEnabled || service.isBusy)
+
+                Text(service.separationMode.shortDescription)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 8) {
+                    if service.isDownloadingSeparationModel {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(service.separationDownloadStatus)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            ProgressView(value: service.separationDownloadProgress)
+                        }
+                    } else if service.isSeparationModelDownloaded {
+                        let mb = String(format: "%.0f MB", Double(service.separationModelSizeBytes) / 1_000_000.0)
+                        Text("MossFormer2 本地模型已就绪（FP16 · \(mb) · Apple Silicon Metal GPU）")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                        Spacer()
+                        Button("清理模型") {
+                            service.deleteSeparationModel()
+                        }
+                        .controlSize(.small)
+                        .disabled(service.isBusy)
+                    } else {
+                        Text(
+                            service.separationMode == .off
+                                ? "按需下载（~112 MB FP16），可把强外放视频/同事重叠声中的本人音色单独抠出。"
+                                : "尚未下载 MossFormer2 模型（~112 MB FP16），下载完成后立即生效。"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(service.separationMode == .off ? Color.secondary : Color.orange)
+                        Spacer()
+                        Button("下载抠图模型") {
+                            service.downloadSeparationModel()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(service.isBusy)
+                    }
+                }
+            }
+
+            // 4. Office-safe continuous auto-learning switch (Default OFF)
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("自动学习我的声纹变化（办公室防污染模式）")
-                    Text("默认关闭。开启后仅在 0 旁人干扰、≥3 秒、近讲清晰、逐秒 ≥0.55 且锁定初始主声纹 (0.58~0.82) 时才自动追加子模板（最多 \(VoiceprintLockService.maxSubPrototypes) 个，可随时一键清空）。")
+                    Text("默认关闭。开启后仅在 0 旁人干扰、≥3 秒、近讲清晰、逐块 ≥0.52 且锁定初始主声纹 (0.58~0.86) 时才自动追加子模板（最多 \(VoiceprintLockService.maxSubPrototypes) 个，可随时一键清空）。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -208,7 +267,7 @@ struct VoiceprintLockSettingsSection: View {
                 HStack {
                     Text("宽松 (0.20 · 防误切短句)")
                     Spacer()
-                    Text("推荐 0.35")
+                    Text("推荐 0.38")
                     Spacer()
                     Text("严格 (0.65 · 强力拦截)")
                 }
@@ -386,7 +445,7 @@ struct VoiceprintLockSettingsSection: View {
             return "请先点击下方「录制我的声纹」完成一次注册，之后可随时开关。"
         }
         if !service.isModelDownloaded {
-            return "本地 CoreML 声纹模型未下载，录制时会自动下载（约 15 MB）。"
+            return "本地 CAM++ v2 CoreML 声纹模型未下载，录制时会自动下载（约 20 MB）。"
         }
         return service.isEnabled
             ? "当前生效：转写前自动校验本地声纹，旁人声音将被拦截或静音。"
@@ -410,6 +469,6 @@ struct VoiceprintLockSettingsSection: View {
             let sizeMB = Double(service.modelSizeBytes) / (1024 * 1024)
             return String(format: "模型已就绪（%.1f MB），尚未录制声纹", sizeMB)
         }
-        return "尚未录制声纹（首次录制会自动下载约 15 MB 本地模型）"
+        return "尚未录制声纹（首次录制会自动下载约 20 MB 本地 CAM++ v2 模型）"
     }
 }

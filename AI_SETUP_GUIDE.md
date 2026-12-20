@@ -50,7 +50,7 @@ system_profiler SPAudioDataType 2>/dev/null | grep -E "^\s{8}[^ ]|Default Input 
 ```
 
 **Requirements:**
-- macOS 15.0+ (Apple Silicon strongly recommended for CoreML / ANE acceleration, ~5–7 ms/sec)
+- macOS 15.0+ (Apple Silicon strongly recommended for CoreML CAM++ v2 acceleration, ~3.2 ms/block)
 - Full **Xcode.app** installed (Command Line Tools alone cannot build `.xcodeproj`)
 - `git` and `cmake` (if `whisper.xcframework` needs to be built from scratch)
 
@@ -165,31 +165,31 @@ Verify `.local-build/Build/Products/Release/VoiceInk.app` exists and the build e
 
 ---
 
-## 5. Pre-Download the On-Device CoreML Speaker Model (~15 MB, Optional but Recommended)
+## 5. Pre-Download the On-Device CoreML Speaker Model (CAM++ v2, ~20 MB, Optional but Recommended)
 
 The app downloads this automatically on first enrollment, but pre-downloading it here makes first-time enrollment instant:
 
 ```zsh
-MODEL_DIR="$HOME/Library/Application Support/com.prakashjoshipax.VoiceInk/VoiceprintLock/speaker-7eab74f"
-REV="7eab74f3463c736418d0eb10296261ae581146c9"
-BASE="https://huggingface.co/FluidInference/speaker-diarization-coreml/resolve/$REV"
+MODEL_DIR="$HOME/Library/Application Support/com.prakashjoshipax.VoiceInk/VoiceprintLock/campplus-v2-f316edb"
+REV="f316edbc70d9023a94aaf8965538aba4330dc28e"
+BASE="https://huggingface.co/FluidInference/campplus-coreml/resolve/$REV"
 FILES=(
-  "FBank.mlmodelc/analytics/coremldata.bin"
-  "FBank.mlmodelc/coremldata.bin"
-  "FBank.mlmodelc/metadata.json"
-  "FBank.mlmodelc/model.mil"
-  "FBank.mlmodelc/weights/weight.bin"
-  "Embedding.mlmodelc/analytics/coremldata.bin"
-  "Embedding.mlmodelc/coremldata.bin"
-  "Embedding.mlmodelc/metadata.json"
-  "Embedding.mlmodelc/model.mil"
-  "Embedding.mlmodelc/weights/weight.bin"
+  "CamPlusPreprocessor_v2.mlmodelc/analytics/coremldata.bin"
+  "CamPlusPreprocessor_v2.mlmodelc/coremldata.bin"
+  "CamPlusPreprocessor_v2.mlmodelc/metadata.json"
+  "CamPlusPreprocessor_v2.mlmodelc/model.mil"
+  "CamPlusPreprocessor_v2.mlmodelc/weights/weight.bin"
+  "CamPlusPlus_v2.mlmodelc/analytics/coremldata.bin"
+  "CamPlusPlus_v2.mlmodelc/coremldata.bin"
+  "CamPlusPlus_v2.mlmodelc/metadata.json"
+  "CamPlusPlus_v2.mlmodelc/model.mil"
+  "CamPlusPlus_v2.mlmodelc/weights/weight.bin"
 )
 
-if [ ! -f "$MODEL_DIR/Embedding.mlmodelc/weights/weight.bin" ]; then
+if [ ! -s "$MODEL_DIR/CamPlusPlus_v2.mlmodelc/weights/weight.bin" ]; then
   for f in "${FILES[@]}"; do
     mkdir -p "$MODEL_DIR/$(dirname "$f")"
-    curl -sSL -f "$BASE/$f" -o "$MODEL_DIR/$f"
+    curl -sSL -f --retry 5 --retry-all-errors "$BASE/$f" -o "$MODEL_DIR/$f"
   done
 fi
 du -sh "$MODEL_DIR"
@@ -216,7 +216,8 @@ sleep 2
 pgrep -fl "/Applications/VoiceInk.app/Contents/MacOS/VoiceInk"
 ```
 
-> **macOS Permissions Note**: Because local builds use ad-hoc signing (`-`), macOS may ask the user once to re-grant **Microphone** and **Accessibility** permissions in System Settings after replacing `/Applications/VoiceInk.app`.
+> **⚠️ macOS Permissions Note (IMPORTANT after every local rebuild!)**: Because local builds use ad-hoc signing (`-`), replacing `/Applications/VoiceInk.app` changes its code-signing hash (CDHash). In macOS **System Settings → Privacy & Security → Accessibility**, the old checked `VoiceInk` entry will look enabled **but silently stop working** (`Fn` hotkey unresponsive or auto-paste fails!).
+> **Fix**: Do NOT just toggle the checkbox — **select the old `VoiceInk` row, click `-` to completely remove it**, then click `+` to re-add `/Applications/VoiceInk.app` and enable it! Do the same for **Microphone** (or run `tccutil reset Microphone com.prakashjoshipax.VoiceInk` and relaunch) if mic capture stops.
 
 ---
 
@@ -224,9 +225,12 @@ pgrep -fl "/Applications/VoiceInk.app/Contents/MacOS/VoiceInk"
 
 > **Agent Instruction (Important!)**: Do **NOT** force a single fixed ASR model or AI enhancement provider. Use the environment scan from **Section 1** (RAM, existing downloaded models, whether Ollama is installed) and ask the user to choose from the clear options below (putting the recommended choice first). If the user is unsure between two models, offer to help them test both side-by-side with the same spoken sentence!
 
-### 7.1 macOS System Permissions (系统权限)
-1. **Microphone (麦克风)**：首次触发录音或录制声纹时点击「允许」。
-2. **Accessibility (辅助功能)**：在「系统设置 → 隐私与安全性 → 辅助功能」中勾选 `VoiceInk`（用于全局 `Fn` 快捷键监听与自动粘贴到当前输入框）。
+### 7.1 macOS System Permissions (系统权限 — 重新编译覆盖安装后必看！)
+1. **Accessibility (辅助功能 — 每次本地重编后必须先删旧再重加！)**：
+   - 打开「系统设置 → 隐私与安全性 → 辅助功能」；
+   - 如果列表里已有旧的 `VoiceInk`，**务必先选中它并点左下角 `-` 号彻底删除**（只关再开往往无效，会导致 `Fn` 按住没反应或识别完无法自动粘贴！）；
+   - 再点 **`+` 号** 重新选择 `/Applications/VoiceInk.app` 添加并打开开关。
+2. **Microphone (麦克风)**：首次触发录音或录制声纹时点击「允许」；如覆盖安装后麦克风无声，在「隐私与安全性 → 麦克风」重新开关，或在终端执行 `tccutil reset Microphone com.prakashjoshipax.VoiceInk` 后重启 VoiceInk 重新授权。
 
 ### 7.2 Step A · 选择本地语音转写模型 (AI Models — 可让用户按内存/语种自选或实测对比)
 向用户展示检测到的本机内存与已有模型，提供以下选项：
@@ -256,7 +260,8 @@ pgrep -fl "/Applications/VoiceInk.app/Contents/MacOS/VoiceInk"
    - **推荐方案**：在 **Settings / Shortcuts** 中将主录音快捷键设为 **`Fn`（Globe）**，触发模式选 **Push to Talk（按住说话）**——按住说话、松手即上屏。
    - **防误触保障**：本 Fork 增强了单修饰键打断机制，按住 `Fn` 后只要再按 `F10`（静音）、`F11/F12`（音量）、方向键或 `Ctrl/Cmd` 等组合键，无论按住多久都会瞬间取消录音，零误触。
 2. **音频输入与防串音**：进入左侧 **Audio**：
-   - 在 **Audio Input** 选择常用麦克风（或使用 Priority Order 配置多麦优先级，如外接麦/iPhone 麦 → MacBook Pro 内置麦）；
+   - 在 **Audio Input** 选择常用麦克风（推荐选 `Selected Microphone → MacBook Pro 麦克风`，或用 Priority Order 配置多麦优先级）；
+   - 按需开启 **「禁止自动使用 iPhone 连续互通麦克风」** 和 **「严格仅用所选麦克风（不可用时不自动切换）」**，防止合盖/锁屏时自动连上 iPhone 连续互通麦克风；
    - 在 **Recording Behavior** 按需开启 **Mute Audio While Recording**（录音时静音系统）或 **Pause Media While Recording**（录音时暂停媒体）。
 
 ### 7.5 Step D · 开启声纹锁与录制声纹 (Voiceprint Lock — 默认关闭，按需开启)
@@ -266,10 +271,22 @@ pgrep -fl "/Applications/VoiceInk.app/Contents/MacOS/VoiceInk"
    - 点击 **「录制我的声纹」**，用平时正常音量和语速从容朗读（上限 **60 秒**，录满 **6 秒**即可随时点高亮的 **「完成录制」**，建议自然读 **15~20 秒**，中途也可点「换一条」多读几句）。
 3. **一键开启与阈值微调**：
    - 打开 **「启用声纹锁（仅识别我的声音）」**（也可随时在**顶部菜单栏下拉菜单**一键热开关；关闭时立即释放模型内存）；
-   - **严格度阈值**推荐保持默认 **`0.35`**（范围 `0.20 ~ 0.65`）。每次录音后卡片底部会显示 `上次检测：...` 相似度分数，方便根据环境微调。
-4. **多麦克风 / 轻声 / 办公室持续学习（均可选）**：
+   - **严格度阈值**推荐保持默认 **`0.38`**（范围 `0.20 ~ 0.65`，实测安全区间 `0.35 ~ 0.42`）。每次录音后卡片底部会显示 `上次检测：...` 相似度分数，方便根据环境微调。
+4. **AI 人声抠图（阿里 MossFormer2 · Metal GPU FP16，默认「智能混音挽救」）**：
+   - 建议在声纹锁卡片中点 **「下载抠图模型」**（自动 8 路并发下载并纯 Swift 转为 112 MB FP16 `.safetensors`，零 Python 依赖，下载完成后自动切至默认的 **「智能混音挽救」** 模式）；
+   - **按芯片性能选择建议（AI 助手可根据 Section 1 检测到的芯片直接给用户推荐）**：
+     | 芯片档位 | 5 秒短句耗时 | 10 秒语音耗时 | 推荐模式 |
+     | :--- | :---: | :---: | :--- |
+     | **M4 / M5 Pro & Max** | ~1.2 秒 | ~2.3 秒 | **智能混音挽救（默认）** 或 **始终开启（强抗外放首选）** |
+     | **M1 / M2 / M3 Pro & Max** | ~1.5–2.5 秒 | ~3–4.5 秒 | **智能混音挽救（默认）** 或 **始终开启** |
+     | **M1 / M2 基础版（如 8GB Air）** | ~2.5–4.5 秒 | ~5–8 秒 | **智能混音挽救（强烈推荐：安静 0 延迟，仅混音触发）** |
+     | **Intel Mac** | 较慢 | 较慢 | **关闭**（仅用 CAM++ v2 声纹锁） |
+   - **常见问题提醒**：
+     - 首次启用 MossFormer2 时会在后台花约 4 秒编译一次 Metal 着色器（仅一次），之后恢复正常速度；
+     - 建议在左侧 **Dictionary → Vocabulary** 批量加入用户常用专业中英术语，可显著减少谐音错字。
+5. **多麦克风 / 轻声 / 办公室持续学习（均可选）**：
    - **手动追加样本（最稳零风险）**：换用耳机/iPhone 麦或模拟办公室轻声说话时，挑安静瞬间点 **「追加样本」**（上限 45 秒，满 4 秒可点完成），最多可存 6 个子模板；
-   - **自动学习（默认关闭）**：可按需开启 **「自动学习我的声纹变化（办公室防污染模式）」**，内置 6 重护栏（0 旁人过滤块、≥3 秒、RMS ≥ -32 dBFS、逐秒 ≥0.55、锁定主声纹 `0.58~0.82`、30 秒冷却）；
+   - **自动学习（默认关闭）**：可按需开启 **「自动学习我的声纹变化（办公室防污染模式）」**，内置 6 重护栏（0 旁人过滤块、≥3 秒、RMS ≥ -32 dBFS、逐块 ≥0.52、锁定主声纹 `0.58~0.86`、30 秒冷却）；
    - **随时无损还原**：点 **「清空学习记录」** 可 1 秒清空所有子模板，保留最初录制的干净主声纹。
 
 ### 7.6 Quick 4-Step Verification Checklist (4 步快速验收)
@@ -283,13 +300,15 @@ pgrep -fl "/Applications/VoiceInk.app/Contents/MacOS/VoiceInk"
 ## 8. Key Modified Files Reference (For Future Maintenance / Upstream Rebase)
 
 All plugin code is isolated in `VoiceInk/Features/VoiceprintLock/`:
-- `VoiceInk/Features/VoiceprintLock/VoiceprintSpeakerModel.swift` — CoreML model downloader, loader/unloader, WAV chunk parser, 10s-tiled embedding & cosine similarity.
-- `VoiceInk/Features/VoiceprintLock/VoiceprintLockService.swift` — Toggleable service, immutable anchor + max-6 LRU multi-prototype store, 6-guardrail office auto-learn, offline short/long/faint-audio filter (`-52 dBFS` classify floor, `-42 dBFS` active speech), streaming gate.
+- `VoiceInk/Features/VoiceprintLock/VoiceprintSpeakerModel.swift` — 3D-Speaker **CAM++ v2 CoreML** downloader (with 3x retry), loader/unloader, Kaldi Int16 waveform scaling, per-utterance FBank CMN, flexible `0.4s–60s` 192-dim embedding & cosine similarity.
+- `VoiceInk/Features/VoiceprintLock/VoiceprintMossFormer2Model.swift` — Pure-Swift **Apple Silicon Metal GPU (`mlx-swift` FP16)** implementation of Alibaba ClearerVoice `MossFormer2_SS_16K` (2-speaker speech separation, Apache-2.0) + zero-dependency 8-way parallel ONNX downloader & local FP16 `.safetensors` converter.
+- `VoiceInk/Features/VoiceprintLock/VoiceprintLockService.swift` — Toggleable service, immutable anchor + max-6 LRU multi-prototype store, 6-guardrail office auto-learn, 3-mode MossFormer2 speech separation (`off` / `autoRescue` / `alwaysOn`), offline `0.5s` centered-window (`1.5s` context) + bidirectional hysteresis + `50ms` energy-valley boundary tightening + `20ms` raised-cosine fade + pure-owner lossless passthrough filter (`-52 dBFS` classify floor, `-42 dBFS` active speech), streaming gate.
 - `VoiceInk/Features/VoiceprintLock/VoiceprintPromptHelper.swift` — Smart SwiftData history prompt selector (prioritizing Chinese+English code-switching) + 5 multi-scenario built-in templates.
-- `VoiceInk/Features/VoiceprintLock/VoiceprintLockSettingsSection.swift` — SwiftUI settings card embedded in Audio Settings.
+- `VoiceInk/Features/VoiceprintLock/VoiceprintLockSettingsSection.swift` — SwiftUI settings card embedded in Audio Settings (with upgrade notice when migrating from legacy 256-dim voiceprints).
 
 Minimal hooks in upstream VoiceInk files:
-- `VoiceInk/Features/AudioSettings/Views/AudioSetupView.swift` — embeds `VoiceprintLockSettingsSection()`.
+- `VoiceInk/Features/AudioSettings/Views/AudioSetupView.swift` — embeds `VoiceprintLockSettingsSection()` + Continuity/Strict microphone toggles.
+- `VoiceInk/Services/AudioDeviceManager.swift` & `AudioDeviceManager+RecordingRouting.swift` — CoreAudio Continuity Microphone detection (`ccwl`/`ccwd`) and strict selected-microphone guard.
 - `VoiceInk/App/MenuBar/MenuBarView.swift` — 1-click Menu Bar toggle.
 - `VoiceInk/Features/Recording/Workflows/VoiceInkEngine.swift` — wraps streaming audio callback only when `VoiceprintLockService.shared.isActive`.
 - `VoiceInk/Features/Recording/Workflows/TranscriptionPipeline.swift` — always runs offline WAV pre-filter when active (handles streaming `.useBatchFallback` such as Cohere Chinese) + skips AI enhancement on empty text.
