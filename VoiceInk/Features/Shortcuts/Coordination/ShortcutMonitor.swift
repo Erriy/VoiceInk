@@ -1124,6 +1124,14 @@ private final class ShortcutMonitorWorker: @unchecked Sendable {
     }
 
     private static let systemDefinedEventRawValue: UInt32 = 14 // NX_SYSDEFINED (media / brightness / volume keys)
+    /// CoreGraphics / SkyLight `CGEventField` IDs for `NX_SYSDEFINED` compound event fields.
+    /// Reading these directly from `CGEvent` avoids calling `NSEvent(cgEvent:)` on the
+    /// background event-tap thread, which otherwise invokes HIToolbox's
+    /// `CreateEventWithCGEvent` -> `TSMAdjustDoubleTapAction` -> `TISCreateInputSourceList`
+    /// and crashes with `_dispatch_assert_queue_fail` (SIGTRAP) on Fn double-tap / Ironwood events.
+    private static let systemDefinedSubtypeField = CGEventField(rawValue: 83)
+    private static let systemDefinedData1Field = CGEventField(rawValue: 149)
+    private static let systemDefinedAuxControlButtonsSubtype: Int64 = 8 // NX_SUBTYPE_AUX_CONTROL_BUTTONS
 
     private static let eventMask: CGEventMask = [
         CGEventType.keyDown,
@@ -1136,14 +1144,22 @@ private final class ShortcutMonitorWorker: @unchecked Sendable {
         mask | (CGEventMask(1) << Int(type.rawValue))
     }
 
+    private static func systemDefinedAuxControlData1(for event: CGEvent) -> Int64? {
+        guard let subtypeField = systemDefinedSubtypeField,
+            let data1Field = systemDefinedData1Field,
+            event.getIntegerValueField(subtypeField) == systemDefinedAuxControlButtonsSubtype
+        else {
+            return nil
+        }
+        return event.getIntegerValueField(data1Field)
+    }
+
     private static func eventKind(for type: CGEventType, event: CGEvent) -> EventKind? {
         if type.rawValue == systemDefinedEventRawValue {
-            guard let nsEvent = NSEvent(cgEvent: event),
-                nsEvent.subtype.rawValue == 8 // NX_SUBTYPE_AUX_CONTROL_BUTTONS
-            else {
+            guard let data1 = systemDefinedAuxControlData1(for: event) else {
                 return nil
             }
-            let keyState = (nsEvent.data1 & 0xFF00) >> 8
+            let keyState = (data1 & 0xFF00) >> 8
             // 0x0A = NX_KEYDOWN
             return keyState == 0x0A ? .systemDefinedKeyDown : nil
         }
@@ -1151,8 +1167,8 @@ private final class ShortcutMonitorWorker: @unchecked Sendable {
     }
 
     private static func systemDefinedKeyCode(for event: CGEvent) -> UInt16 {
-        guard let nsEvent = NSEvent(cgEvent: event) else { return 0 }
-        return UInt16(clamping: (nsEvent.data1 & 0xFFFF_0000) >> 16)
+        guard let data1 = systemDefinedAuxControlData1(for: event) else { return 0 }
+        return UInt16(clamping: (data1 & 0xFFFF_0000) >> 16)
     }
 }
 
