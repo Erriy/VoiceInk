@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 // MARK: - Colours
@@ -84,6 +85,7 @@ private struct HistoryCardSlice: ViewModifier {
                             .padding(.top, isFirst ? -6 : 0)
                             .padding(.bottom, isLast ? -6 : 0)
                     }
+                    .allowsHitTesting(false)
             }
     }
 }
@@ -111,8 +113,13 @@ struct HistoryTranscriptRow: View {
     let onOpen: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHovered = false
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var isRowHovered = false
+    @State private var isCopyHovered = false
+    @State private var isCopyPressed = false
     @State private var didCopy = false
+
+    private var isHovered: Bool { isRowHovered || isCopyHovered || isCopyPressed }
 
     private var state: HistoryEntryState { transcription.historyEntryState }
     private var failed: Bool { state == .failed || state == .canceled }
@@ -151,33 +158,53 @@ struct HistoryTranscriptRow: View {
 
             let showsCopy = isHovered || didCopy
 
-            VStack(alignment: .trailing, spacing: 4) {
-                Text(transcription.timestamp, format: .dateTime.hour().minute())
-                    .font(.subheadline.weight(.medium))
-                    .monospacedDigit()
-                    .foregroundStyle(AppTheme.Text.secondary)
+            ZStack(alignment: .trailing) {
+                VStack(alignment: .trailing, spacing: 4) {
+                    Text(transcription.timestamp, format: .dateTime.hour().minute())
+                        .font(.subheadline.weight(.medium))
+                        .monospacedDigit()
+                        .foregroundStyle(AppTheme.Text.secondary)
 
-                Text(transcription.duration > 0 ? HistoryFormat.clock(transcription.duration) : " ")
-                    .font(.subheadline)
-                    .monospacedDigit()
-                    .foregroundStyle(AppTheme.Text.muted)
-                    .frame(height: 22)
-            }
-            .frame(minWidth: 40, alignment: .trailing)
-            .opacity(showsCopy ? 0 : 1)
-            .offset(x: showsCopy ? -4 : 0)
-            // The pill floats over the time without changing the row's layout.
-            .overlay(alignment: .trailing) {
-                copyPill
-                    .opacity(showsCopy ? 1 : 0)
-                    .scaleEffect(showsCopy ? 1 : 0.96, anchor: .trailing)
-                    .offset(x: showsCopy ? 0 : 6)
-                    .allowsHitTesting(showsCopy)
+                    Text(transcription.duration > 0 ? HistoryFormat.clock(transcription.duration) : " ")
+                        .font(.subheadline)
+                        .monospacedDigit()
+                        .foregroundStyle(AppTheme.Text.muted)
+                        .frame(height: 22)
+                }
+                .frame(minWidth: 40, alignment: .trailing)
+                .opacity(showsCopy ? 0 : 1)
+                .offset(x: showsCopy ? -4 : 0)
+                .allowsHitTesting(false)
+
+                if showsCopy {
+                    copyPillVisual
+                        .allowsHitTesting(false)
+                        .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .trailing)))
+
+                    CopyNativeButton(
+                        isEnabled: isEnabled,
+                        toolTip: String(localized: "Copy transcription"),
+                        accessibilityLabel: didCopy
+                            ? String(localized: "Copied")
+                            : String(localized: "Copy transcription"),
+                        onHover: { isCopyHovered = $0 },
+                        onPressChange: { isCopyPressed = $0 },
+                        onClick: copy
+                    )
+                    .frame(width: 28, height: 28)
+                }
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
         .background(rowFill)
+        .background(
+            RowHoverTracker(isEnabled: isEnabled) { hovering in
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                    isRowHovered = hovering
+                }
+            }
+        )
         .overlay(alignment: .top) {
             if showsSeparator && !isHovered && !isSelected && !isHighlighted {
                 Rectangle()
@@ -210,11 +237,6 @@ struct HistoryTranscriptRow: View {
             if let onDelete {
                 Divider()
                 Button("Delete…", role: .destructive, action: onDelete)
-            }
-        }
-        .onHover { hovering in
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
-                isHovered = hovering
             }
         }
         .accessibilityElement(children: .contain)
@@ -288,34 +310,256 @@ struct HistoryTranscriptRow: View {
         }
     }
 
-    private var copyPill: some View {
-        Button(action: copy) {
-            ZStack {
-                Image(systemName: "doc.on.doc")
-                    .font(.caption.weight(.semibold))
-                    .scaleEffect(didCopy ? 0.5 : 1)
-                    .opacity(didCopy ? 0 : 1)
-                Image(systemName: "checkmark")
-                    .font(.caption.weight(.bold))
-                    .scaleEffect(didCopy ? 1 : 0.5)
-                    .opacity(didCopy ? 1 : 0)
-            }
-            .foregroundStyle(didCopy ? AppTheme.Status.positive : AppTheme.Text.secondary)
-            .frame(width: 24, height: 24)
-            .modifier(GlassCircleBackground(isActive: false))
-            .contentShape(Circle())
+    private var copyPillVisual: some View {
+        ZStack {
+            Image(systemName: "doc.on.doc")
+                .font(.caption.weight(.semibold))
+                .scaleEffect(didCopy ? 0.5 : 1)
+                .opacity(didCopy ? 0 : 1)
+            Image(systemName: "checkmark")
+                .font(.caption.weight(.bold))
+                .scaleEffect(didCopy ? 1 : 0.5)
+                .opacity(didCopy ? 1 : 0)
         }
-        .buttonStyle(.plain)
-        .help("Copy transcription")
-        .accessibilityLabel(didCopy ? "Copied" : "Copy transcription")
+        .foregroundStyle(didCopy ? AppTheme.Status.positive : AppTheme.Text.secondary)
+        .frame(width: 28, height: 28)
+        .modifier(CopyPillGlassBackground(isHovered: isCopyHovered))
+        .scaleEffect(isCopyPressed ? 0.92 : 1)
+        .opacity(isCopyPressed ? 0.85 : 1)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isCopyPressed)
     }
 
     private func copy() {
-        _ = ClipboardManager.copyToClipboard(transcription.preferredHistoryText)
+        ClipboardManager.copyToClipboard(transcription.preferredHistoryText)
         CopyFeedback.flash(
             $didCopy,
             showing: reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.82),
             hiding: reduceMotion ? nil : .easeInOut(duration: 0.25)
         )
+    }
+}
+
+/// Native AppKit click target for the row copy button so clicks are handled directly via
+/// AppKit hit-testing without competing with SwiftUI row tap / scroll / glass gestures.
+private struct CopyNativeButton: NSViewRepresentable {
+    let isEnabled: Bool
+    let toolTip: String
+    let accessibilityLabel: String
+    let onHover: (Bool) -> Void
+    let onPressChange: (Bool) -> Void
+    let onClick: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onClick: onClick)
+    }
+
+    func makeNSView(context: Context) -> NativeButton {
+        let button = NativeButton()
+        button.isBordered = false
+        button.title = ""
+        button.bezelStyle = .regularSquare
+        button.setButtonType(.momentaryChange)
+        button.isTransparent = true
+        button.focusRingType = .none
+        button.target = context.coordinator
+        button.action = #selector(Coordinator.handleClick)
+        apply(to: button, coordinator: context.coordinator)
+        return button
+    }
+
+    func updateNSView(_ button: NativeButton, context: Context) {
+        apply(to: button, coordinator: context.coordinator)
+    }
+
+    private func apply(to button: NativeButton, coordinator: Coordinator) {
+        coordinator.onClick = onClick
+        button.isEnabled = isEnabled
+        button.toolTip = toolTip
+        button.setAccessibilityLabel(accessibilityLabel)
+        button.onHover = onHover
+        button.onPressChange = onPressChange
+        button.onClick = onClick
+    }
+
+    final class Coordinator: NSObject {
+        var onClick: () -> Void
+
+        init(onClick: @escaping () -> Void) {
+            self.onClick = onClick
+        }
+
+        @objc func handleClick() {
+            onClick()
+        }
+    }
+
+    final class NativeButton: NSButton {
+        var onHover: ((Bool) -> Void)?
+        var onPressChange: ((Bool) -> Void)?
+        var onClick: (() -> Void)?
+
+        override var mouseDownCanMoveWindow: Bool { false }
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            guard trackingAreas.isEmpty else { return }
+            addTrackingArea(
+                NSTrackingArea(
+                    rect: .zero,
+                    options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                    owner: self
+                )
+            )
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onHover?(false)
+                    self?.onPressChange?(false)
+                }
+            }
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            onHover?(true)
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            onHover?(false)
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            guard isEnabled, let window else { return }
+            onPressChange?(true)
+            var isInside = true
+            while let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+                let pt = convert(next.locationInWindow, from: nil)
+                isInside = bounds.contains(pt)
+                onPressChange?(isInside)
+                if next.type == .leftMouseUp {
+                    break
+                }
+            }
+            onPressChange?(false)
+            if isInside {
+                onClick?()
+            }
+        }
+    }
+}
+
+/// Non-interactive glass circle so Liquid Glass's own interactive gesture recognizer does not
+/// compete with Button click handling inside a tappable row.
+private struct CopyPillGlassBackground: ViewModifier {
+    let isHovered: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content
+                .background(Circle().fill(isHovered ? AppTheme.Surface.card : .clear))
+                .glassEffect(.regular, in: Circle())
+        } else {
+            content.background(
+                Circle().fill(isHovered ? AppTheme.Surface.card : AppTheme.Surface.controlActive)
+            )
+        }
+    }
+}
+
+/// Tracks pointer presence over the entire row rect via AppKit `NSTrackingArea` so hover stays
+/// stable across child buttons, glass effects, scroll containers, and non-activating panels.
+private struct RowHoverTracker: NSViewRepresentable {
+    let isEnabled: Bool
+    let onChange: (Bool) -> Void
+
+    func makeNSView(context: Context) -> TrackingView {
+        let view = TrackingView()
+        view.onChange = onChange
+        view.setTrackingEnabled(isEnabled, deferred: true)
+        return view
+    }
+
+    func updateNSView(_ view: TrackingView, context: Context) {
+        view.onChange = onChange
+        view.setTrackingEnabled(isEnabled, deferred: true)
+    }
+
+    final class TrackingView: NSView {
+        var onChange: ((Bool) -> Void)?
+        private var isTrackingEnabled = true
+        private var isCurrentlyHovered = false
+
+        func setTrackingEnabled(_ enabled: Bool, deferred: Bool) {
+            isTrackingEnabled = enabled
+            if !enabled {
+                reportHover(false, deferred: deferred)
+            }
+        }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            guard trackingAreas.isEmpty else { return }
+            let inside = isMouseInsideVisibleRect()
+            var options: NSTrackingArea.Options = [
+                .mouseEnteredAndExited,
+                .activeAlways,
+                .inVisibleRect,
+            ]
+            if inside {
+                options.insert(.assumeInside)
+            }
+            addTrackingArea(NSTrackingArea(rect: .zero, options: options, owner: self))
+            if inside {
+                reportHover(true, deferred: true)
+            }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil {
+                reportHover(false, deferred: true)
+            }
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            guard isTrackingEnabled, let window, window.isVisible, window.isOnActiveSpace else { return }
+            reportHover(true, deferred: false)
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            reportHover(false, deferred: false)
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            nil
+        }
+
+        private func isMouseInsideVisibleRect() -> Bool {
+            guard isTrackingEnabled, let window, window.isVisible, window.isOnActiveSpace else {
+                return false
+            }
+            let windowPoint = window.mouseLocationOutsideOfEventStream
+            let localPoint = convert(windowPoint, from: nil)
+            return visibleRect.contains(localPoint)
+        }
+
+        private func reportHover(_ hovering: Bool, deferred: Bool) {
+            let resolved = isTrackingEnabled && hovering
+            guard resolved != isCurrentlyHovered else { return }
+            isCurrentlyHovered = resolved
+            if deferred {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.onChange?(self.isCurrentlyHovered)
+                }
+            } else {
+                onChange?(resolved)
+            }
+        }
     }
 }

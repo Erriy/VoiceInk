@@ -56,6 +56,7 @@ struct SidePanel<PanelContent: View>: ViewModifier {
         }
         .clipped()
         .ignoresSafeArea()
+        .allowsHitTesting(isPresented)
     }
 
     private var panelSurface: some View {
