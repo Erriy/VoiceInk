@@ -62,6 +62,11 @@ local: check setup
 			SIGNING_IDENTITY=$$(printf '%s\n' "$$SIGNING_IDENTITIES" | awk 'NF { print; exit }'); \
 		elif [ "$$SIGNING_IDENTITY_COUNT" -gt 1 ]; then \
 			echo "Multiple Apple Development identities found; set LOCAL_CODESIGN_IDENTITY to choose one; using ad-hoc signing"; \
+		else \
+			LOCAL_DEV_IDENTITY=$$(security find-identity -v -p codesigning 2>/dev/null | awk '/"VoiceInk Local Dev"/ { print $$2; exit }'); \
+			if [ -n "$$LOCAL_DEV_IDENTITY" ]; then \
+				SIGNING_IDENTITY="$$LOCAL_DEV_IDENTITY"; \
+			fi; \
 		fi; \
 	fi; \
 	if [ -n "$$SIGNING_IDENTITY" ] && [ "$$SIGNING_IDENTITY" != "-" ]; then \
