@@ -116,6 +116,16 @@ struct LocalModelDetailPanel: View {
                 summaryActions
             }
 
+            if state == .downloaded, let bundle = metalUpgrade {
+                Divider()
+                metalUpgradeRow(bundle)
+            }
+
+            if state == .downloaded, let service = refineService, service.canUpgrade {
+                Divider()
+                refineUpgradeRow(service)
+            }
+
             // Only a failed VoiceInk Refine download needs a line of its own.
             if let error = refineErrorNote {
                 Divider()
@@ -208,8 +218,51 @@ struct LocalModelDetailPanel: View {
         }
     }
 
+    private var metalUpgrade: CohereMetalBundle? {
+        transcribeCppModel.flatMap { controller.transcribeCppModelManager.metalUpgrade(for: $0) }
+    }
+
+    private func metalUpgradeRow(_ bundle: CohereMetalBundle) -> some View {
+        upgradeRow(
+            title: String(localized: "Faster engine available"),
+            detail: String(
+                format: String(
+                    localized: "Quicker results and smoother live text. %@ download."
+                ),
+                ByteCountFormatter.string(fromByteCount: bundle.totalSize, countStyle: .file)
+            )
+        ) {
+            if let model = transcribeCppModel {
+                controller.transcribeCppModelManager.startMetalUpgrade(model)
+            }
+        }
+    }
+
+    private func refineUpgradeRow(_ service: VoiceInkRefineService) -> some View {
+        let size = ByteCountFormatter.string(fromByteCount: service.model.totalBytes, countStyle: .file)
+        return upgradeRow(
+            title: String(localized: "Newer version available"),
+            detail: "\(service.model.upgradeBenefit) · \(size)"
+        ) {
+            service.startDownload()
+        }
+    }
+
+    private func upgradeRow(title: String, detail: String, action: @escaping () -> Void) -> some View {
+        HStack(spacing: 12) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "bolt.fill")
+                    .font(.callout)
+                    .foregroundStyle(AppTheme.Text.primary)
+                summaryText(title, detail: detail)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            CatalogDownloadButton(style: .regular, title: "Upgrade", action: action)
+        }
+    }
+
     private var refineErrorNote: String? {
-        guard state == .notDownloaded else { return nil }
+        guard state == .notDownloaded || refineService?.canUpgrade == true else { return nil }
         return refineService?.downloadError
     }
 
@@ -258,7 +311,11 @@ struct LocalModelDetailPanel: View {
                 infoRow("Memory", systemImage: "memorychip", value: String(format: "%.1f GB", ram))
             }
             Divider()
-            infoRow("Engine", systemImage: "cpu", value: family.engineName)
+            if let model = transcribeCppModel, controller.transcribeCppModelManager.hasEngineChoice(model) {
+                enginePickerRow(model)
+            } else {
+                infoRow("Engine", systemImage: "cpu", value: family.engineName)
+            }
             if let size = specs.sizeText {
                 Divider()
                 infoRow("Size", systemImage: "internaldrive", value: size)
@@ -283,6 +340,50 @@ struct LocalModelDetailPanel: View {
         .padding(.vertical, 8)
     }
 
+    private func enginePickerRow(_ model: TranscribeCppModel) -> some View {
+        let manager = controller.transcribeCppModelManager
+        return HStack(spacing: 10) {
+            detailIcon("cpu", size: 24)
+
+            Text("Engine")
+                .font(.callout.weight(.medium))
+
+            InfoTip(engineTip(for: model))
+                .padding(.leading, -6)
+
+            Spacer()
+
+            Picker("Engine", selection: Binding(
+                get: { manager.selectedEngine(for: model) },
+                set: { manager.selectEngine($0, for: model) }
+            )) {
+                ForEach(CohereEngine.allCases) { engine in
+                    Text(verbatim: engineTitle(engine)).tag(engine)
+                }
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .controlSize(.small)
+            .fixedSize()
+            .disabled(manager.hasActiveTask(model))
+        }
+        .padding(.vertical, 6)
+    }
+
+    private func engineTip(for model: TranscribeCppModel) -> LocalizedStringKey {
+        guard let speed = CohereMetalModelCatalog.measuredSpeed(for: model.name) else {
+            return "cohere-metal runs on your Mac's GPU and is recommended on Apple Silicon for faster transcription."
+        }
+        return "cohere-metal runs on your Mac's GPU and is recommended on Apple Silicon for faster transcription. On an M2 Pro, \(model.displayName) transcribes \(speed.gpu)× faster than real time with cohere-metal, and \(speed.standard)× with transcribe.cpp."
+    }
+
+    private func engineTitle(_ engine: CohereEngine) -> String {
+        switch engine {
+        case .gpu: String(localized: "cohere-metal (GPU)")
+        case .standard: family.engineName
+        }
+    }
+
     private func detailIcon(_ systemName: String, size: CGFloat) -> some View {
         Image(systemName: systemName)
             .font(.system(size: size * 0.46, weight: .semibold))
@@ -305,6 +406,11 @@ struct LocalModelDetailPanel: View {
         case .transcription(let model): return RecommendedLocalModels.sealed.contains(model.name)
         case .refine(let model): return model.isRecommended
         }
+    }
+
+    private var transcribeCppModel: TranscribeCppModel? {
+        if case .transcription(let model) = subject { return model as? TranscribeCppModel }
+        return nil
     }
 
     private var refineModel: VoiceInkRefineModel? {
