@@ -35,9 +35,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let engine else { return .terminateNow }
 
-        // GGML aborts at exit if a local model still holds GPU memory, so free models first.
+        // GGML/MLX abort at exit if a local model still holds GPU memory, so free models first.
         Task { @MainActor in
-            await engine.resetRecordingSession()
+            await engine.resetRecordingSession(forShutdown: true)
             self.replyToTermination()
         }
         Task { @MainActor in

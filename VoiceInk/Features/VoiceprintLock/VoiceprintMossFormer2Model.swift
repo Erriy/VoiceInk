@@ -28,8 +28,22 @@ enum VoiceprintMossFormer2Model {
         modelDirectory.appendingPathComponent(weightsFilename)
     }
 
-    private static let lock = NSLock()
+    private static let activeCacheLimitBytes = 64 * 1_024 * 1_024
+    private static let idleUnloadDelay: Duration = .seconds(120)
+    /// Clips up to 20 s run in a single GPU pass; longer clips use overlap-add chunking
+    /// with speaker-channel permutation alignment so peak GPU memory stays strictly bounded.
+    static let maxSinglePassSamples = 320_000     // 20.0 s at 16 kHz
+    static let chunkSamples = 256_000             // 16.0 s at 16 kHz
+    static let chunkOverlapSamples = 48_000       // 3.0 s at 16 kHz
+    private static let overlapEdgeGuardSamples = 160  // 10 ms conv boundary guard
+
+    private static let stateLock = NSLock()
+    private static let inferenceLock = NSLock()
     private static var loadedGraph: MossFormer2Graph?
+    private static var activeSeparationCount = 0
+    private static var pendingUnload = false
+    private static var idleUnloadTask: Task<Void, Never>?
+    private static var memoryPressureSource: DispatchSourceMemoryPressure?
     private static let logger = Logger(subsystem: "com.prakashjoshipax.voiceink", category: "VoiceprintMossFormer2")
 
     static var isDownloaded: Bool {
@@ -105,11 +119,105 @@ enum VoiceprintMossFormer2Model {
         logger.notice("MossFormer2 FP16 safetensors ready at \(weightsURL.path, privacy: .public)")
     }
 
+    private static func installMemoryPressureMonitorIfNeededLocked() {
+        guard memoryPressureSource == nil else { return }
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: .global(qos: .utility)
+        )
+        source.setEventHandler {
+            logger.notice("Memory pressure received; unloading MossFormer2 MLX FP16")
+            unload()
+        }
+        source.resume()
+        memoryPressureSource = source
+    }
+
+    private static func scheduleIdleUnloadLocked() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(for: idleUnloadDelay)
+            guard !Task.isCancelled else { return }
+            unloadIfIdle()
+        }
+    }
+
+    private static func drainGPUCache() {
+        Stream.gpu.synchronize()
+        Memory.cacheLimit = 0
+        Memory.clearCache()
+        Stream.gpu.synchronize()
+    }
+
+    private static func releaseGraphAndDrainGPU(_ graph: MossFormer2Graph?) {
+        Stream.gpu.synchronize()
+        Memory.cacheLimit = 0
+        var dropped = graph
+        autoreleasepool {
+            _ = dropped
+            dropped = nil
+        }
+        Stream.gpu.synchronize()
+        Memory.clearCache()
+        Stream.gpu.synchronize()
+    }
+
+    private static func unloadIfIdle() {
+        let dropped: MossFormer2Graph? = stateLock.withLock {
+            guard activeSeparationCount == 0, let graph = loadedGraph else { return nil }
+            idleUnloadTask?.cancel()
+            idleUnloadTask = nil
+            loadedGraph = nil
+            pendingUnload = false
+            return graph
+        }
+        guard dropped != nil else { return }
+        releaseGraphAndDrainGPU(dropped)
+        logger.notice("MossFormer2 MLX FP16 idle-unloaded and GPU cache cleared")
+    }
+
     /// Loads FP16 safetensors weights onto Metal GPU. Safe to call repeatedly.
     static func load() throws {
-        lock.lock()
-        defer { lock.unlock() }
-        if loadedGraph != nil { return }
+        inferenceLock.lock()
+        defer { inferenceLock.unlock() }
+
+        let alreadyLoaded: Bool = stateLock.withLock {
+            installMemoryPressureMonitorIfNeededLocked()
+            idleUnloadTask?.cancel()
+            idleUnloadTask = nil
+            if loadedGraph != nil {
+                scheduleIdleUnloadLocked()
+                return true
+            }
+            activeSeparationCount += 1
+            pendingUnload = false
+            return false
+        }
+        if alreadyLoaded { return }
+
+        defer {
+            drainGPUCache()
+            let droppedForPendingUnload: MossFormer2Graph? = stateLock.withLock {
+                activeSeparationCount = max(0, activeSeparationCount - 1)
+                if pendingUnload && activeSeparationCount == 0 {
+                    let g = loadedGraph
+                    loadedGraph = nil
+                    pendingUnload = false
+                    idleUnloadTask?.cancel()
+                    idleUnloadTask = nil
+                    return g
+                }
+                if activeSeparationCount == 0 && loadedGraph != nil {
+                    scheduleIdleUnloadLocked()
+                }
+                return nil
+            }
+            if let droppedForPendingUnload {
+                releaseGraphAndDrainGPU(droppedForPendingUnload)
+                logger.notice("MossFormer2 MLX FP16 deferred-unloaded and GPU cache cleared")
+            }
+        }
+
         guard isDownloaded else {
             throw NSError(
                 domain: "VoiceprintMossFormer2",
@@ -118,23 +226,49 @@ enum VoiceprintMossFormer2Model {
             )
         }
         let t0 = CFAbsoluteTimeGetCurrent()
-        let arrays = try MLX.loadArrays(url: weightsURL)
-        let graph = try MossFormer2Graph(weights: arrays)
-        loadedGraph = graph
-        // Run a tiny 0.13s warmup pass on Metal GPU so shader compilation happens in background
-        // rather than on the user's first mixed recording.
-        let warmupLen = 2048 + 8
-        _ = graph.forward(padded: [Float](repeating: 0, count: warmupLen), origLen: warmupLen)
+        Memory.cacheLimit = activeCacheLimitBytes
+        let graph: MossFormer2Graph = try autoreleasepool {
+            let arrays = try MLX.loadArrays(url: weightsURL)
+            let g = try MossFormer2Graph(weights: arrays)
+            // Run a tiny 0.13s warmup pass on Metal GPU so shader compilation happens in background
+            // rather than on the user's first mixed recording.
+            let warmupLen = 2048 + 8
+            _ = g.forward(padded: [Float](repeating: 0, count: warmupLen), origLen: warmupLen)
+            return g
+        }
+        stateLock.withLock {
+            loadedGraph = graph
+        }
         let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000
         logger.notice("MossFormer2 MLX FP16 loaded & warmed up in \(ms, format: .fixed(precision: 1), privacy: .public) ms")
     }
 
     static func unload() {
-        lock.lock()
-        loadedGraph = nil
-        lock.unlock()
-        Memory.clearCache()
-        logger.notice("MossFormer2 MLX FP16 unloaded and GPU cache cleared")
+        enum Action {
+            case deferUntilIdle
+            case drop(MossFormer2Graph?)
+        }
+        let action: Action = stateLock.withLock {
+            idleUnloadTask?.cancel()
+            idleUnloadTask = nil
+            if activeSeparationCount > 0 {
+                pendingUnload = true
+                return .deferUntilIdle
+            }
+            let g = loadedGraph
+            loadedGraph = nil
+            pendingUnload = false
+            return .drop(g)
+        }
+        switch action {
+        case .deferUntilIdle:
+            return
+        case .drop(let graph):
+            releaseGraphAndDrainGPU(graph)
+            if graph != nil {
+                logger.notice("MossFormer2 MLX FP16 unloaded and GPU cache cleared")
+            }
+        }
     }
 
     static func deleteLocalModel() {
@@ -143,15 +277,52 @@ enum VoiceprintMossFormer2Model {
     }
 
     /// Separates a 16 kHz mono Float32 waveform into two clean speaker stems on Metal GPU.
-    /// Uses FP32 linear-attention accumulation so arbitrary durations (up to 60 s+) never overflow FP16.
+    /// Uses FP32 linear-attention accumulation so arbitrary durations never overflow FP16,
+    /// caps MLX's Metal buffer cache, drains GPU cache on exit, and chunks clips > 20 s with
+    /// permutation-aligned overlap-add so peak GPU footprint stays strictly bounded.
     static func separate(samples16k: [Float]) throws -> (stem0: [Float], stem1: [Float], elapsedMs: Double) {
         let t0 = CFAbsoluteTimeGetCurrent()
         guard !samples16k.isEmpty else { return ([], [], 0) }
 
-        lock.lock()
-        defer { lock.unlock() }
+        inferenceLock.lock()
+        defer { inferenceLock.unlock() }
 
-        if loadedGraph == nil {
+        stateLock.withLock {
+            installMemoryPressureMonitorIfNeededLocked()
+            idleUnloadTask?.cancel()
+            idleUnloadTask = nil
+            activeSeparationCount += 1
+        }
+
+        defer {
+            drainGPUCache()
+            let droppedForPendingUnload: MossFormer2Graph? = stateLock.withLock {
+                activeSeparationCount = max(0, activeSeparationCount - 1)
+                if pendingUnload && activeSeparationCount == 0 {
+                    let g = loadedGraph
+                    loadedGraph = nil
+                    pendingUnload = false
+                    idleUnloadTask?.cancel()
+                    idleUnloadTask = nil
+                    return g
+                }
+                if activeSeparationCount == 0 && loadedGraph != nil {
+                    scheduleIdleUnloadLocked()
+                }
+                return nil
+            }
+            if let droppedForPendingUnload {
+                releaseGraphAndDrainGPU(droppedForPendingUnload)
+                logger.notice("MossFormer2 MLX FP16 deferred-unloaded after separation")
+            }
+        }
+
+        Memory.cacheLimit = activeCacheLimitBytes
+
+        let graph: MossFormer2Graph
+        if let existing = stateLock.withLock({ loadedGraph }) {
+            graph = existing
+        } else {
             guard isDownloaded else {
                 throw NSError(
                     domain: "VoiceprintMossFormer2",
@@ -159,28 +330,125 @@ enum VoiceprintMossFormer2Model {
                     userInfo: [NSLocalizedDescriptionKey: "MossFormer2 模型尚未下载。"]
                 )
             }
-            let arrays = try MLX.loadArrays(url: weightsURL)
-            loadedGraph = try MossFormer2Graph(weights: arrays)
+            let loaded: MossFormer2Graph = try autoreleasepool {
+                let arrays = try MLX.loadArrays(url: weightsURL)
+                return try MossFormer2Graph(weights: arrays)
+            }
+            stateLock.withLock { loadedGraph = loaded }
+            graph = loaded
         }
-        guard let graph = loadedGraph else {
-            throw NSError(domain: "VoiceprintMossFormer2", code: 3, userInfo: nil)
+
+        let (s0, s1) = try separateChunked(
+            samples16k: samples16k,
+            maxSinglePass: maxSinglePassSamples,
+            chunkLength: chunkSamples,
+            overlapLength: chunkOverlapSamples
+        ) { chunk in
+            let origLen = chunk.count
+            // Pad length to 2048 * k + 8 so Encoder (k=16, s=8) yields an exact multiple of group_size=256.
+            let k = max(1, (max(0, origLen - 8) + 2047) / 2048)
+            let paddedLen = 2048 * k + 8
+            var padded = [Float](repeating: 0, count: paddedLen)
+            padded.replaceSubrange(0..<origLen, with: chunk)
+            let result = autoreleasepool {
+                graph.forward(padded: padded, origLen: origLen)
+            }
+            Stream.gpu.synchronize()
+            Memory.clearCache()
+            return result
         }
-
-        let origLen = samples16k.count
-        // Pad length to 2048 * k + 8 so Encoder (k=16, s=8) yields an exact multiple of group_size=256.
-        let k = max(1, (max(0, origLen - 8) + 2047) / 2048)
-        let paddedLen = 2048 * k + 8
-
-        var padded = [Float](repeating: 0, count: paddedLen)
-        padded.replaceSubrange(0..<origLen, with: samples16k)
-
-        let (s0, s1) = graph.forward(padded: padded, origLen: origLen)
 
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
         logger.notice(
-            "MossFormer2 MLX FP16 separated \(Double(origLen) / 16000.0, format: .fixed(precision: 2), privacy: .public)s audio in \(elapsedMs, format: .fixed(precision: 1), privacy: .public) ms"
+            "MossFormer2 MLX FP16 separated \(Double(samples16k.count) / 16000.0, format: .fixed(precision: 2), privacy: .public)s audio in \(elapsedMs, format: .fixed(precision: 1), privacy: .public) ms"
         )
         return (s0, s1, elapsedMs)
+    }
+
+    /// Overlap-add chunked separation with speaker-channel permutation alignment.
+    /// Clips <= `maxSinglePass` run in a single pass with zero chunking overhead.
+    static func separateChunked(
+        samples16k: [Float],
+        maxSinglePass: Int = maxSinglePassSamples,
+        chunkLength: Int = chunkSamples,
+        overlapLength: Int = chunkOverlapSamples,
+        separateChunk: ([Float]) throws -> ([Float], [Float])
+    ) throws -> ([Float], [Float]) {
+        let total = samples16k.count
+        guard total > 0 else { return ([], []) }
+        guard total > maxSinglePass, chunkLength > overlapLength, overlapLength > 0 else {
+            return try separateChunk(samples16k)
+        }
+
+        var out0 = [Float](repeating: 0, count: total)
+        var out1 = [Float](repeating: 0, count: total)
+        let hop = chunkLength - overlapLength
+
+        var chunkStart = 0
+        var prevEnd = 0
+        var isFirst = true
+
+        while chunkStart < total {
+            let chunkEnd = min(chunkStart + chunkLength, total)
+            let chunk = Array(samples16k[chunkStart..<chunkEnd])
+            var (c0, c1) = try separateChunk(chunk)
+            let chunkLen = min(chunk.count, min(c0.count, c1.count))
+
+            if isFirst {
+                out0.replaceSubrange(chunkStart..<(chunkStart + chunkLen), with: c0[0..<chunkLen])
+                out1.replaceSubrange(chunkStart..<(chunkStart + chunkLen), with: c1[0..<chunkLen])
+                isFirst = false
+            } else {
+                let ovLen = min(prevEnd - chunkStart, chunkLen)
+                if ovLen > 0 {
+                    // Align speaker permutation on the interior of the overlap window (skipping conv edges).
+                    let edge = min(overlapEdgeGuardSamples, ovLen / 8)
+                    let corrStart = edge
+                    let corrEnd = max(corrStart + 1, ovLen - edge)
+                    var sameScore: Double = 0
+                    var swapScore: Double = 0
+                    for k in corrStart..<corrEnd {
+                        let a0 = Double(out0[chunkStart + k])
+                        let a1 = Double(out1[chunkStart + k])
+                        let b0 = Double(c0[k])
+                        let b1 = Double(c1[k])
+                        sameScore += a0 * b0 + a1 * b1
+                        swapScore += a0 * b1 + a1 * b0
+                    }
+                    if swapScore > sameScore {
+                        swap(&c0, &c1)
+                    }
+
+                    // Raised-cosine crossfade across [edge ..< ovLen - edge].
+                    let fadeLen = max(1, ovLen - 2 * edge)
+                    for k in edge..<(ovLen - edge) {
+                        let phase = Float(k - edge) / Float(fadeLen)
+                        let w = 0.5 * (1.0 - cosf(.pi * phase))
+                        let idx = chunkStart + k
+                        out0[idx] = out0[idx] * (1.0 - w) + c0[k] * w
+                        out1[idx] = out1[idx] * (1.0 - w) + c1[k] * w
+                    }
+                    if ovLen - edge < ovLen {
+                        for k in (ovLen - edge)..<ovLen {
+                            let idx = chunkStart + k
+                            out0[idx] = c0[k]
+                            out1[idx] = c1[k]
+                        }
+                    }
+                }
+
+                if ovLen < chunkLen {
+                    out0.replaceSubrange((chunkStart + ovLen)..<(chunkStart + chunkLen), with: c0[ovLen..<chunkLen])
+                    out1.replaceSubrange((chunkStart + ovLen)..<(chunkStart + chunkLen), with: c1[ovLen..<chunkLen])
+                }
+            }
+
+            prevEnd = max(prevEnd, chunkStart + chunkLen)
+            if chunkEnd >= total { break }
+            chunkStart += hop
+        }
+
+        return (out0, out1)
     }
 
     // MARK: - Streaming Download Helper
@@ -636,8 +904,35 @@ private final class MossFormer2Graph {
         conv1DecW = try fp16("mask_net.conv1_decoder.weight")
         decConvTW = try fp16("dec.weight")
 
-        // Materialize all weights onto GPU once at load time.
-        eval(encConvW, decConvTW, maskNormW, conv1dEncW, conv1dOutW, conv1DecW)
+        // Materialize all weights onto GPU once at load time so lazy casts/slices
+        // do not retain source safetensors buffers.
+        var allWeights: [MLXArray] = [
+            encConvW, maskNormW, maskNormB, conv1dEncW, posScale, posInvFreq, ropeInvFreq,
+            intraMdlNormW, intraMdlNormB, intraNormW, intraNormB,
+            maskPReLU, conv1dOutW, conv1dOutB, outputW, outputB, outputGateW, outputGateB, conv1DecW, decConvTW,
+        ]
+        allWeights.reserveCapacity(allWeights.count + 24 * 46)
+        for fl in flashes {
+            allWeights.append(contentsOf: [
+                fl.toHidden.scaleG, fl.toHidden.linearW, fl.toHidden.linearB, fl.toHidden.conv.dwWeight,
+                fl.toQK.scaleG, fl.toQK.linearW, fl.toQK.linearB, fl.toQK.conv.dwWeight,
+                fl.gamma0, fl.gamma1, fl.gamma2, fl.gamma3,
+                fl.beta0, fl.beta1, fl.beta2, fl.beta3,
+                fl.toOut.scaleG, fl.toOut.linearW, fl.toOut.linearB, fl.toOut.conv.dwWeight,
+            ])
+        }
+        for fs in fsmns {
+            allWeights.append(contentsOf: [
+                fs.conv1W, fs.conv1B, fs.conv1PReLU, fs.norm1W, fs.norm1B,
+                fs.toU.normW, fs.toU.normB, fs.toU.linearW, fs.toU.linearB, fs.toU.conv.dwWeight,
+                fs.toV.normW, fs.toV.normB, fs.toV.linearW, fs.toV.linearB, fs.toV.conv.dwWeight,
+                fs.fsmnLinW, fs.fsmnLinB, fs.fsmnProjW,
+                fs.denseConv1W, fs.denseNorm1W, fs.denseNorm1B, fs.densePReLU1,
+                fs.denseConv2W, fs.denseNorm2W, fs.denseNorm2B, fs.densePReLU2,
+                fs.norm2W, fs.norm2B, fs.conv2W, fs.conv2B,
+            ])
+        }
+        eval(allWeights)
     }
 
     func forward(padded: [Float], origLen: Int) -> ([Float], [Float]) {
@@ -661,15 +956,17 @@ private final class MossFormer2Graph {
         let ropeFreqs = stacked([ropeAngles, ropeAngles], axis: -1).reshaped([1, seqLen, 32])
         let ropeCos = cos(ropeFreqs).asType(.float16)
         let ropeSin = sin(ropeFreqs).asType(.float16)
+        eval(encOut, x, ropeCos, ropeSin)
 
         // 3. Computation_Block (24 x [FLASH + Gated_FSMN_Block_Dilated])
+        // Evaluate every layer inside autoreleasepool so transient activation buffers are freed
+        // immediately instead of building a 12-layer lazy GPU graph.
         let skipAroundIntra = x
         var intra = x
         for i in 0..<24 {
-            intra = applyFlash(intra, flashLayers[i], seqLen: seqLen, ropeCos: ropeCos, ropeSin: ropeSin)
-            intra = applyFSMN(intra, fsmnLayers[i])
-            // Evaluate once at midpoint to keep peak GPU memory bounded without stalling every 4 blocks
-            if i == 11 {
+            autoreleasepool {
+                intra = applyFlash(intra, flashLayers[i], seqLen: seqLen, ropeCos: ropeCos, ropeSin: ropeSin)
+                intra = applyFSMN(intra, fsmnLayers[i])
                 eval(intra)
             }
         }

@@ -3,15 +3,30 @@ import Foundation
 import os.log
 
 class FluidAudioTranscriptionService: TranscriptionService {
-    @MainActor private(set) lazy var unifiedStreamingModels = UnifiedModelCache {
-        StreamingUnifiedAsrManager(
-            config: FluidAudioModelManager.parakeetUnifiedStreamingConfig,
-            encoderPrecision: FluidAudioModelManager.parakeetUnifiedPrecision
-        )
+    @MainActor private var _unifiedStreamingModels: UnifiedModelCache<StreamingUnifiedAsrManager>?
+    @MainActor private var _unifiedBatchModels: UnifiedModelCache<UnifiedAsrManager>?
+
+    @MainActor var unifiedStreamingModels: UnifiedModelCache<StreamingUnifiedAsrManager> {
+        if let existing = _unifiedStreamingModels { return existing }
+        let cache = UnifiedModelCache {
+            StreamingUnifiedAsrManager(
+                config: FluidAudioModelManager.parakeetUnifiedStreamingConfig,
+                encoderPrecision: FluidAudioModelManager.parakeetUnifiedPrecision
+            )
+        }
+        _unifiedStreamingModels = cache
+        return cache
     }
-    @MainActor private lazy var unifiedBatchModels = UnifiedModelCache {
-        UnifiedAsrManager(encoderPrecision: FluidAudioModelManager.parakeetUnifiedPrecision)
+
+    @MainActor private var unifiedBatchModels: UnifiedModelCache<UnifiedAsrManager> {
+        if let existing = _unifiedBatchModels { return existing }
+        let cache = UnifiedModelCache {
+            UnifiedAsrManager(encoderPrecision: FluidAudioModelManager.parakeetUnifiedPrecision)
+        }
+        _unifiedBatchModels = cache
+        return cache
     }
+
     private var asrManager: AsrManager?
     private var nemotronAsrManager: StreamingNemotronMultilingualAsrManager?
     private var vadManager: VadManager?
@@ -19,8 +34,50 @@ class FluidAudioTranscriptionService: TranscriptionService {
     private var activeNemotronModelName: String?
     private var cachedModels: AsrModels?
     private var loadingTask: (version: AsrModelVersion, task: Task<AsrModels, Error>)?
+    private var notificationObservers: [NSObjectProtocol] = []
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
     private let audioConverter = AudioConverter()
     private let logger = Logger(subsystem: "com.prakashjoshipax.voiceink", category: "FluidAudioTranscriptionService")
+
+    init() {
+        let center = NotificationCenter.default
+        notificationObservers.append(
+            center.addObserver(forName: .didChangeModel, object: nil, queue: nil) { [weak self] notification in
+                guard let modelName = notification.userInfo?["modelName"] as? String else { return }
+                let selectedProvider = TranscriptionModelRegistry.models.first(where: { $0.name == modelName })?.provider
+                if selectedProvider != .fluidAudio {
+                    Task { await self?.cleanup() }
+                } else if !FluidAudioModelManager.isParakeetUnifiedModel(named: modelName) {
+                    Task { @MainActor [weak self] in
+                        await self?._unifiedStreamingModels?.unload()
+                        await self?._unifiedBatchModels?.unload()
+                    }
+                }
+            }
+        )
+        notificationObservers.append(
+            center.addObserver(forName: .fluidAudioModelDeleted, object: nil, queue: nil) { [weak self] _ in
+                Task { await self?.cleanup() }
+            }
+        )
+
+        let pressureSource = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: .global(qos: .utility)
+        )
+        pressureSource.setEventHandler { [weak self] in
+            Task { await self?.cleanup() }
+        }
+        pressureSource.resume()
+        memoryPressureSource = pressureSource
+    }
+
+    deinit {
+        memoryPressureSource?.cancel()
+        for observer in notificationObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
 
     @MainActor
     func prewarmUnifiedModel(isRealtime: Bool) async throws {
@@ -281,9 +338,17 @@ class FluidAudioTranscriptionService: TranscriptionService {
         }
     }
 
-    // Releases ASR/VAD resources but preserves cached models for reuse
+    // Releases ASR/VAD resources, cached AsrModels, and any loaded Parakeet Unified caches.
     func cleanup() async {
+        loadingTask?.task.cancel()
+        loadingTask = nil
+        cachedModels = nil
         await cleanupLoadedManagers()
+        let (streaming, batch) = await MainActor.run {
+            (_unifiedStreamingModels, _unifiedBatchModels)
+        }
+        await streaming?.unload()
+        await batch?.unload()
     }
 
 }

@@ -16,7 +16,11 @@ extension TimeInterval {
 }
 
 class WaveformGenerator {
-    private static let cache = NSCache<NSString, NSArray>()
+    private static let cache: NSCache<NSString, NSArray> = {
+        let cache = NSCache<NSString, NSArray>()
+        cache.countLimit = 64
+        return cache
+    }()
 
     static func generateWaveformSamples(from url: URL, sampleCount: Int = 200) async -> [Float] {
         let cacheKey = url.absoluteString as NSString
@@ -68,6 +72,7 @@ class WaveformGenerator {
 class AudioPlayerManager: ObservableObject {
     private var audioPlayer: AVAudioPlayer?
     private var timer: Timer?
+    private var waveformTask: Task<Void, Never>?
     @Published var isPlaying = false
     @Published var currentTime: TimeInterval = 0
     @Published var duration: TimeInterval = 0
@@ -82,6 +87,12 @@ class AudioPlayerManager: ObservableObject {
     }
 
     func loadAudio(from url: URL) {
+        cleanup()
+        isPlaying = false
+        currentTime = 0
+        duration = 0
+        waveformSamples = []
+
         do {
             audioPlayer = try AVAudioPlayer(contentsOf: url)
             audioPlayer?.enableRate = true
@@ -89,14 +100,14 @@ class AudioPlayerManager: ObservableObject {
             duration = audioPlayer?.duration ?? 0
             isLoadingWaveform = true
 
-            Task {
+            waveformTask = Task { @MainActor [weak self] in
                 let samples = await WaveformGenerator.generateWaveformSamples(from: url)
-                await MainActor.run {
-                    self.waveformSamples = samples
-                    self.isLoadingWaveform = false
-                }
+                guard !Task.isCancelled else { return }
+                self?.waveformSamples = samples
+                self?.isLoadingWaveform = false
             }
         } catch {
+            isLoadingWaveform = false
             print("Error loading audio: \(error.localizedDescription)")
         }
     }
@@ -129,6 +140,7 @@ class AudioPlayerManager: ObservableObject {
     }
 
     private func startTimer() {
+        stopTimer()
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             self.currentTime = self.audioPlayer?.currentTime ?? 0
@@ -145,9 +157,12 @@ class AudioPlayerManager: ObservableObject {
     }
 
     func cleanup() {
+        waveformTask?.cancel()
+        waveformTask = nil
         stopTimer()
         audioPlayer?.stop()
         audioPlayer = nil
+        isPlaying = false
     }
 
     deinit {

@@ -5,7 +5,9 @@ final class TriggerAppIconCache {
 
     private let icons = NSCache<NSString, NSImage>()
 
-    private init() {}
+    private init() {
+        icons.countLimit = 128
+    }
 
     func icon(for bundleId: String) -> NSImage? {
         let key = bundleId as NSString

@@ -110,6 +110,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
     private var activeRecordingContextStore: RecordingContextSnapshotStore?
     private var activeRecordingContextTasks: [Task<Void, Never>] = []
     private var voiceInkRefinePreparationTask: Task<Void, Never>?
+    private var modelPreloadTask: Task<Void, Never>?
     private var activeVoiceprintStreamingGate: VoiceprintStreamingGate?
 
     let recorder = Recorder()
@@ -413,8 +414,16 @@ class VoiceInkEngine: NSObject, ObservableObject {
 
                             self.scheduleVoiceInkRefinePreparation(for: startID)
 
-                            Task { @MainActor [weak self] in
-                                guard let self else { return }
+                            self.modelPreloadTask?.cancel()
+                            self.modelPreloadTask = Task { @MainActor [weak self] in
+                                guard let self,
+                                    !Task.isCancelled,
+                                    self.activeRecordingStartID == startID,
+                                    self.recordingState == .recording,
+                                    !self.shouldCancelRecording
+                                else {
+                                    return
+                                }
 
                                 let currentModel = ModeRuntimeResolver.transcriptionConfiguration(
                                     transcriptionModelManager: self.transcriptionModelManager
@@ -433,6 +442,12 @@ class VoiceInkEngine: NSObject, ObservableObject {
                                         } catch {
                                             self.logger.error("❌ Model loading failed: \(error, privacy: .public)")
                                         }
+                                        if Task.isCancelled || self.shouldCancelRecording
+                                            || (self.activeRecordingStartID != startID
+                                                && self.recordingState == .idle)
+                                        {
+                                            await self.whisperModelManager.cleanupResources()
+                                        }
                                     }
                                 } else if let fluidAudioModel = currentModel as? FluidAudioModel {
                                     // Unified streaming does not need the offline encoder.
@@ -443,11 +458,22 @@ class VoiceInkEngine: NSObject, ObservableObject {
                                     }
                                     try? await self.serviceRegistry.fluidAudioTranscriptionService.loadModel(
                                         for: fluidAudioModel)
+                                    if Task.isCancelled || self.shouldCancelRecording
+                                        || (self.activeRecordingStartID != startID
+                                            && self.recordingState == .idle)
+                                    {
+                                        await self.serviceRegistry.fluidAudioTranscriptionService.cleanup()
+                                    }
                                 } else if let transcribeCppModel = currentModel as? TranscribeCppModel {
                                     try? await self.serviceRegistry.transcribeCppTranscriptionService.loadModel(
                                         for: transcribeCppModel)
+                                    if Task.isCancelled || self.shouldCancelRecording
+                                        || (self.activeRecordingStartID != startID
+                                            && self.recordingState == .idle)
+                                    {
+                                        await self.serviceRegistry.transcribeCppTranscriptionService.cleanup()
+                                    }
                                 }
-
                             }
 
                         } catch {
@@ -764,7 +790,9 @@ class VoiceInkEngine: NSObject, ObservableObject {
         }
     }
 
-    func resetRecordingSession() async {
+    func resetRecordingSession(forShutdown: Bool = false) async {
+        modelPreloadTask?.cancel()
+        modelPreloadTask = nil
         activeVoiceprintStreamingGate?.cancel()
         activeVoiceprintStreamingGate = nil
         cancelCurrentSession()
@@ -780,11 +808,13 @@ class VoiceInkEngine: NSObject, ObservableObject {
         await recorder.stopRecording()
         recordedFile = nil
         recordingState = .idle
-        await cleanupResources()
+        await cleanupResources(forShutdown: forShutdown)
     }
 
     private func requestRecordingCancellation() {
         shouldCancelRecording = true
+        modelPreloadTask?.cancel()
+        modelPreloadTask = nil
 
         if (recordingState == .transcribing || recordingState == .enhancing),
             let activePipelineTranscriptionID
@@ -954,13 +984,20 @@ class VoiceInkEngine: NSObject, ObservableObject {
         await VoiceInkRefineService.unloadPreparedModelIfNeeded()
     }
 
-    func cleanupResources() async {
+    func cleanupResources(forShutdown: Bool = false) async {
         logger.notice("cleanupResources: releasing model resources")
+        let pendingPreload = modelPreloadTask
+        modelPreloadTask = nil
+        pendingPreload?.cancel()
         activeRecordingStartID = nil
         activeRecordingUseCase = .newSession
         await finishRecorderSession()
         await whisperModelManager.cleanupResources()
         await serviceRegistry.cleanup()
+        if forShutdown {
+            VoiceprintMossFormer2Model.unload()
+            VoiceprintSpeakerModel.unload()
+        }
         logger.notice("cleanupResources: completed")
     }
 

@@ -357,6 +357,11 @@ class FluidAudioModelManager: ObservableObject {
 
         // Notify TranscriptionModelManager to clear currentTranscriptionModel if it matches
         modelStateRevision += 1
+        NotificationCenter.default.post(
+            name: .fluidAudioModelDeleted,
+            object: nil,
+            userInfo: ["modelName": model.name]
+        )
         onModelDeleted?(model.name)
     }
 

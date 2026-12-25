@@ -44,9 +44,14 @@ enum VoiceprintSpeakerModel {
         rootDirectory.appendingPathComponent(modelID, isDirectory: true)
     }
 
+    private static let idleUnloadDelay: Duration = .seconds(300)
     private static let lock = NSLock()
     private static var preprocessorModel: MLModel?
     private static var embeddingModel: MLModel?
+    private static var activeEmbedCount = 0
+    private static var pendingUnload = false
+    private static var idleUnloadTask: Task<Void, Never>?
+    private static var memoryPressureSource: DispatchSourceMemoryPressure?
     private static let logger = Logger(subsystem: "com.prakashjoshipax.voiceink", category: "VoiceprintSpeakerModel")
 
     static var isDownloaded: Bool {
@@ -130,10 +135,62 @@ enum VoiceprintSpeakerModel {
         logger.notice("CAM++ v2 CoreML speaker model downloaded to \(modelDirectory.path, privacy: .public)")
     }
 
+    private static func installMemoryPressureMonitorIfNeededLocked() {
+        guard memoryPressureSource == nil else { return }
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: .global(qos: .utility)
+        )
+        source.setEventHandler {
+            logger.notice("Memory pressure received; unloading CAM++ v2 speaker model")
+            unload()
+        }
+        source.resume()
+        memoryPressureSource = source
+    }
+
+    private static func scheduleIdleUnloadLocked() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(for: idleUnloadDelay)
+            guard !Task.isCancelled else { return }
+            unloadIfIdle()
+        }
+    }
+
+    private static func unloadIfIdle() {
+        var dropped: (MLModel?, MLModel?) = (nil, nil)
+        let didUnload: Bool = lock.withLock {
+            guard activeEmbedCount == 0, preprocessorModel != nil || embeddingModel != nil else { return false }
+            idleUnloadTask?.cancel()
+            idleUnloadTask = nil
+            dropped = (preprocessorModel, embeddingModel)
+            preprocessorModel = nil
+            embeddingModel = nil
+            pendingUnload = false
+            return true
+        }
+        if didUnload {
+            autoreleasepool {
+                _ = dropped
+                dropped = (nil, nil)
+            }
+            logger.notice("CAM++ v2 CoreML speaker model idle-unloaded")
+        }
+    }
+
     static func load() throws {
         lock.lock()
         defer { lock.unlock() }
-        if preprocessorModel != nil && embeddingModel != nil { return }
+        installMemoryPressureMonitorIfNeededLocked()
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
+        if preprocessorModel != nil && embeddingModel != nil {
+            if activeEmbedCount == 0 {
+                scheduleIdleUnloadLocked()
+            }
+            return
+        }
 
         guard isDownloaded else {
             throw NSError(
@@ -143,30 +200,58 @@ enum VoiceprintSpeakerModel {
             )
         }
 
-        let prepCfg = MLModelConfiguration()
-        prepCfg.computeUnits = .cpuOnly
-        let prep = try MLModel(
-            contentsOf: modelDirectory.appendingPathComponent("CamPlusPreprocessor_v2.mlmodelc"),
-            configuration: prepCfg
-        )
+        let (prep, emb): (MLModel, MLModel) = try autoreleasepool {
+            let prepCfg = MLModelConfiguration()
+            prepCfg.computeUnits = .cpuOnly
+            let prep = try MLModel(
+                contentsOf: modelDirectory.appendingPathComponent("CamPlusPreprocessor_v2.mlmodelc"),
+                configuration: prepCfg
+            )
 
-        let embCfg = MLModelConfiguration()
-        embCfg.computeUnits = .cpuAndGPU
-        let emb = try MLModel(
-            contentsOf: modelDirectory.appendingPathComponent("CamPlusPlus_v2.mlmodelc"),
-            configuration: embCfg
-        )
+            let embCfg = MLModelConfiguration()
+            embCfg.computeUnits = .cpuAndGPU
+            let emb = try MLModel(
+                contentsOf: modelDirectory.appendingPathComponent("CamPlusPlus_v2.mlmodelc"),
+                configuration: embCfg
+            )
+            return (prep, emb)
+        }
 
         preprocessorModel = prep
         embeddingModel = emb
+        pendingUnload = false
+        if activeEmbedCount == 0 {
+            scheduleIdleUnloadLocked()
+        }
         logger.notice("CAM++ v2 CoreML speaker model loaded")
     }
 
     static func unload() {
-        lock.lock()
-        preprocessorModel = nil
-        embeddingModel = nil
-        lock.unlock()
+        var dropped: (MLModel?, MLModel?) = (nil, nil)
+        let didUnload: Bool = lock.withLock {
+            idleUnloadTask?.cancel()
+            idleUnloadTask = nil
+            if activeEmbedCount > 0 {
+                pendingUnload = true
+                return false
+            }
+            guard preprocessorModel != nil || embeddingModel != nil else {
+                pendingUnload = false
+                return false
+            }
+            dropped = (preprocessorModel, embeddingModel)
+            preprocessorModel = nil
+            embeddingModel = nil
+            pendingUnload = false
+            return true
+        }
+        if didUnload {
+            autoreleasepool {
+                _ = dropped
+                dropped = (nil, nil)
+            }
+            logger.notice("CAM++ v2 CoreML speaker model unloaded")
+        }
     }
 
     /// Computes an L2-normalized 192-dim speaker embedding vector for 16 kHz mono Float32 samples in [-1, 1].
@@ -181,8 +266,13 @@ enum VoiceprintSpeakerModel {
         try load()
 
         lock.lock()
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
         let prep = preprocessorModel
         let emb = embeddingModel
+        if prep != nil && emb != nil {
+            activeEmbedCount += 1
+        }
         lock.unlock()
 
         guard let prep, let emb else {
@@ -193,106 +283,135 @@ enum VoiceprintSpeakerModel {
             )
         }
 
-        // Clamp length natively to [0.4 s, 60.0 s] without 10-second tiling distortion.
-        let buf: [Float]
-        if samples.count < minSamples {
-            var padded = [Float](repeating: 0, count: minSamples)
-            var off = 0
-            while off < minSamples {
-                let n = min(samples.count, minSamples - off)
-                padded.replaceSubrange(off..<(off + n), with: samples.prefix(n))
-                off += n
+        defer {
+            var dropped: (MLModel?, MLModel?) = (nil, nil)
+            let didUnload: Bool = lock.withLock {
+                activeEmbedCount = max(0, activeEmbedCount - 1)
+                if pendingUnload && activeEmbedCount == 0 {
+                    dropped = (preprocessorModel, embeddingModel)
+                    preprocessorModel = nil
+                    embeddingModel = nil
+                    pendingUnload = false
+                    idleUnloadTask?.cancel()
+                    idleUnloadTask = nil
+                    return dropped.0 != nil || dropped.1 != nil
+                }
+                if activeEmbedCount == 0 && (preprocessorModel != nil || embeddingModel != nil) {
+                    scheduleIdleUnloadLocked()
+                }
+                return false
             }
-            buf = padded
-        } else if samples.count > maxSamples {
-            buf = Array(samples.suffix(maxSamples))
-        } else {
-            buf = samples
+            if didUnload {
+                autoreleasepool {
+                    _ = dropped
+                    dropped = (nil, nil)
+                }
+                logger.notice("CAM++ v2 CoreML speaker model deferred-unloaded")
+            }
         }
 
-        // Kaldi fbank preprocessor expects Int16-scale float waveform (-32768 ... 32767).
-        let waveArr = try MLMultiArray(shape: [1, NSNumber(value: buf.count)], dataType: .float32)
-        let wPtr = waveArr.dataPointer.assumingMemoryBound(to: Float.self)
-        var scale: Float = 32768.0
-        buf.withUnsafeBufferPointer { src in
-            if let base = src.baseAddress {
-                vDSP_vsmul(base, 1, &scale, wPtr, 1, vDSP_Length(buf.count))
+        return try autoreleasepool {
+            // Clamp length natively to [0.4 s, 60.0 s] without 10-second tiling distortion.
+            let buf: [Float]
+            if samples.count < minSamples {
+                var padded = [Float](repeating: 0, count: minSamples)
+                var off = 0
+                while off < minSamples {
+                    let n = min(samples.count, minSamples - off)
+                    padded.replaceSubrange(off..<(off + n), with: samples.prefix(n))
+                    off += n
+                }
+                buf = padded
+            } else if samples.count > maxSamples {
+                buf = Array(samples.suffix(maxSamples))
+            } else {
+                buf = samples
             }
-        }
 
-        let prepIn = try MLDictionaryFeatureProvider(dictionary: ["waveform": MLFeatureValue(multiArray: waveArr)])
-        let prepOut = try prep.prediction(from: prepIn)
-        guard let featsRaw = prepOut.featureValue(for: "features")?.multiArrayValue else {
-            throw NSError(
-                domain: "VoiceprintSpeakerModel",
-                code: 3,
-                userInfo: [NSLocalizedDescriptionKey: "Missing preprocessor features output"]
+            // Kaldi fbank preprocessor expects Int16-scale float waveform (-32768 ... 32767).
+            let waveArr = try MLMultiArray(shape: [1, NSNumber(value: buf.count)], dataType: .float32)
+            let wPtr = waveArr.dataPointer.assumingMemoryBound(to: Float.self)
+            var scale: Float = 32768.0
+            buf.withUnsafeBufferPointer { src in
+                if let base = src.baseAddress {
+                    vDSP_vsmul(base, 1, &scale, wPtr, 1, vDSP_Length(buf.count))
+                }
+            }
+
+            let prepIn = try MLDictionaryFeatureProvider(dictionary: ["waveform": MLFeatureValue(multiArray: waveArr)])
+            let prepOut = try prep.prediction(from: prepIn)
+            guard let featsRaw = prepOut.featureValue(for: "features")?.multiArrayValue else {
+                throw NSError(
+                    domain: "VoiceprintSpeakerModel",
+                    code: 3,
+                    userInfo: [NSLocalizedDescriptionKey: "Missing preprocessor features output"]
+                )
+            }
+
+            // Subtract per-utterance mean per mel band (80 bands) as required by 3D-Speaker / FunASR CAM++.
+            let shape = featsRaw.shape.map { $0.intValue }
+            let frameCount = shape.count == 3 ? shape[1] : shape[0]
+            let melCount = shape.count == 3 ? shape[2] : shape[1]
+            guard frameCount > 0, melCount > 0 else {
+                throw NSError(
+                    domain: "VoiceprintSpeakerModel",
+                    code: 5,
+                    userInfo: [NSLocalizedDescriptionKey: "Empty fbank features"]
+                )
+            }
+
+            let normed = try MLMultiArray(
+                shape: [1, NSNumber(value: frameCount), NSNumber(value: melCount)],
+                dataType: .float32
             )
-        }
+            let dst = normed.dataPointer.assumingMemoryBound(to: Float.self)
+            let src = featsRaw.dataPointer.assumingMemoryBound(to: Float.self)
+            let strides = featsRaw.strides.map { $0.intValue }
+            let sT = shape.count == 3 ? strides[1] : strides[0]
+            let sF = shape.count == 3 ? strides[2] : strides[1]
 
-        // Subtract per-utterance mean per mel band (80 bands) as required by 3D-Speaker / FunASR CAM++.
-        let shape = featsRaw.shape.map { $0.intValue }
-        let frameCount = shape.count == 3 ? shape[1] : shape[0]
-        let melCount = shape.count == 3 ? shape[2] : shape[1]
-        guard frameCount > 0, melCount > 0 else {
-            throw NSError(
-                domain: "VoiceprintSpeakerModel",
-                code: 5,
-                userInfo: [NSLocalizedDescriptionKey: "Empty fbank features"]
-            )
-        }
-
-        let normed = try MLMultiArray(
-            shape: [1, NSNumber(value: frameCount), NSNumber(value: melCount)],
-            dataType: .float32
-        )
-        let dst = normed.dataPointer.assumingMemoryBound(to: Float.self)
-        let src = featsRaw.dataPointer.assumingMemoryBound(to: Float.self)
-        let strides = featsRaw.strides.map { $0.intValue }
-        let sT = shape.count == 3 ? strides[1] : strides[0]
-        let sF = shape.count == 3 ? strides[2] : strides[1]
-
-        var means = [Float](repeating: 0, count: melCount)
-        for t in 0..<frameCount {
-            let srcRow = t * sT
-            let dstRow = t * melCount
-            for f in 0..<melCount {
-                let v = src[srcRow + f * sF]
-                dst[dstRow + f] = v
-                means[f] += v
+            var means = [Float](repeating: 0, count: melCount)
+            for t in 0..<frameCount {
+                let srcRow = t * sT
+                let dstRow = t * melCount
+                for f in 0..<melCount {
+                    let v = src[srcRow + f * sF]
+                    dst[dstRow + f] = v
+                    means[f] += v
+                }
             }
-        }
-        let invT = 1.0 / Float(frameCount)
-        for f in 0..<melCount { means[f] *= invT }
-        for t in 0..<frameCount {
-            let dstRow = t * melCount
-            for f in 0..<melCount {
-                dst[dstRow + f] -= means[f]
+            let invT = 1.0 / Float(frameCount)
+            for f in 0..<melCount { means[f] *= invT }
+            for t in 0..<frameCount {
+                let dstRow = t * melCount
+                for f in 0..<melCount {
+                    dst[dstRow + f] -= means[f]
+                }
             }
-        }
 
-        let embIn = try MLDictionaryFeatureProvider(dictionary: ["feats": MLFeatureValue(multiArray: normed)])
-        let embOut = try emb.prediction(from: embIn)
-        guard let embArr = embOut.featureValue(for: "embedding")?.multiArrayValue else {
-            throw NSError(
-                domain: "VoiceprintSpeakerModel",
-                code: 4,
-                userInfo: [NSLocalizedDescriptionKey: "Missing embedding output"]
-            )
-        }
+            let embIn = try MLDictionaryFeatureProvider(dictionary: ["feats": MLFeatureValue(multiArray: normed)])
+            let embOut = try emb.prediction(from: embIn)
+            guard let embArr = embOut.featureValue(for: "embedding")?.multiArrayValue else {
+                throw NSError(
+                    domain: "VoiceprintSpeakerModel",
+                    code: 4,
+                    userInfo: [NSLocalizedDescriptionKey: "Missing embedding output"]
+                )
+            }
 
-        let dim = embArr.count
-        var vec = [Float](repeating: 0, count: dim)
-        for i in 0..<dim { vec[i] = embArr[i].floatValue }
+            let dim = embArr.count
+            var vec = [Float](repeating: 0, count: dim)
+            for i in 0..<dim { vec[i] = embArr[i].floatValue }
 
-        var normSq: Float = 0
-        vDSP_svesq(vec, 1, &normSq, vDSP_Length(dim))
-        let norm = sqrtf(normSq)
-        if norm > 0 {
-            var inv = 1.0 / norm
-            vDSP_vsmul(vec, 1, &inv, &vec, 1, vDSP_Length(dim))
+            var normSq: Float = 0
+            vDSP_svesq(vec, 1, &normSq, vDSP_Length(dim))
+            let norm = sqrtf(normSq)
+            if norm > 0 {
+                var inv = 1.0 / norm
+                vDSP_vsmul(vec, 1, &inv, &vec, 1, vDSP_Length(dim))
+            }
+            return vec
         }
-        return vec
     }
 
     static func cosine(_ a: [Float], _ b: [Float]) -> Float {

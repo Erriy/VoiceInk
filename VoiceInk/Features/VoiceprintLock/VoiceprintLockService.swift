@@ -300,7 +300,7 @@ final class VoiceprintLockService: ObservableObject {
             UserDefaults.standard.set(separationMode.rawValue, forKey: Keys.separationMode)
             if separationMode == .off {
                 VoiceprintMossFormer2Model.unload()
-            } else if isActive && isSeparationModelDownloaded {
+            } else if separationMode == .alwaysOn && isActive && isSeparationModelDownloaded {
                 warmUpSeparationModelInBackground()
             }
         }
@@ -417,7 +417,8 @@ final class VoiceprintLockService: ObservableObject {
             isEnabled = false
         } else if isActive {
             warmUpModelInBackground()
-            if separationMode != .off && isSeparationModelDownloaded {
+            // Do NOT eagerly preload MossFormer2 in `.autoRescue` mode; load lazily on first separation.
+            if separationMode == .alwaysOn && isSeparationModelDownloaded {
                 warmUpSeparationModelInBackground()
             }
         }
@@ -441,7 +442,7 @@ final class VoiceprintLockService: ObservableObject {
     }
 
     func warmUpSeparationModelInBackground() {
-        guard isActive, separationMode != .off, isSeparationModelDownloaded else { return }
+        guard isActive, separationMode == .alwaysOn, isSeparationModelDownloaded else { return }
         Task.detached(priority: .utility) {
             try? VoiceprintMossFormer2Model.load()
         }

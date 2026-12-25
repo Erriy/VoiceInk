@@ -76,6 +76,22 @@ final class UnifiedModelCache<Manager: UnifiedModel> {
         }
     }
 
+    var isLoaded: Bool {
+        modelTask != nil
+    }
+
+    func unload() async {
+        await access.lock()
+        defer { access.unlock() }
+        guard let task = modelTask else { return }
+        modelTask = nil
+        task.cancel()
+        if let loaded = try? await task.value {
+            await loaded.cleanup()
+        }
+        logger.notice("Unified \(String(describing: Manager.self), privacy: .public) unloaded")
+    }
+
     private func reset(_ usedManager: Manager) async throws {
         do {
             try await usedManager.reset()
