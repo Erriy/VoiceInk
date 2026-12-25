@@ -16,8 +16,17 @@ class TranscriptionServiceRegistry {
     )
     private(set) lazy var cloudTranscriptionService = CloudTranscriptionService()
     private(set) lazy var nativeAppleTranscriptionService = NativeAppleTranscriptionService()
-    private(set) lazy var fluidAudioTranscriptionService = FluidAudioTranscriptionService()
+    private var cachedFluidAudioTranscriptionService: FluidAudioTranscriptionService?
     private var cachedTranscribeCppTranscriptionService: TranscribeCppTranscriptionService?
+
+    var fluidAudioTranscriptionService: FluidAudioTranscriptionService {
+        if let cachedFluidAudioTranscriptionService {
+            return cachedFluidAudioTranscriptionService
+        }
+        let service = FluidAudioTranscriptionService()
+        cachedFluidAudioTranscriptionService = service
+        return service
+    }
 
     var transcribeCppTranscriptionService: TranscribeCppTranscriptionService {
         if let cachedTranscribeCppTranscriptionService {
@@ -86,8 +95,12 @@ class TranscriptionServiceRegistry {
         configuration.isRealtimeEnabled
     }
 
-    func cleanup() async {
-        await fluidAudioTranscriptionService.cleanup()
+    func cleanup(forShutdown: Bool = false) async {
+        if forShutdown {
+            await cachedFluidAudioTranscriptionService?.unloadAll()
+        } else {
+            await cachedFluidAudioTranscriptionService?.cleanup()
+        }
         await cachedTranscribeCppTranscriptionService?.cleanup()
     }
 }

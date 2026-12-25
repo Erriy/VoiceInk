@@ -425,6 +425,15 @@ class VoiceInkEngine: NSObject, ObservableObject {
                                     return
                                 }
 
+                                @MainActor
+                                func shouldCleanupStalePreload() -> Bool {
+                                    (Task.isCancelled || self.shouldCancelRecording
+                                        || self.activeRecordingStartID != startID)
+                                        && self.recordingState == .idle
+                                        && self.activeRecordingStartID == nil
+                                        && self.activePipelineTranscriptionID == nil
+                                }
+
                                 let currentModel = ModeRuntimeResolver.transcriptionConfiguration(
                                     transcriptionModelManager: self.transcriptionModelManager
                                 )?.model
@@ -442,10 +451,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
                                         } catch {
                                             self.logger.error("❌ Model loading failed: \(error, privacy: .public)")
                                         }
-                                        if Task.isCancelled || self.shouldCancelRecording
-                                            || (self.activeRecordingStartID != startID
-                                                && self.recordingState == .idle)
-                                        {
+                                        if shouldCleanupStalePreload() {
                                             await self.whisperModelManager.cleanupResources()
                                         }
                                     }
@@ -458,19 +464,13 @@ class VoiceInkEngine: NSObject, ObservableObject {
                                     }
                                     try? await self.serviceRegistry.fluidAudioTranscriptionService.loadModel(
                                         for: fluidAudioModel)
-                                    if Task.isCancelled || self.shouldCancelRecording
-                                        || (self.activeRecordingStartID != startID
-                                            && self.recordingState == .idle)
-                                    {
-                                        await self.serviceRegistry.fluidAudioTranscriptionService.cleanup()
+                                    if shouldCleanupStalePreload() {
+                                        await self.serviceRegistry.fluidAudioTranscriptionService.unloadAll()
                                     }
                                 } else if let transcribeCppModel = currentModel as? TranscribeCppModel {
                                     try? await self.serviceRegistry.transcribeCppTranscriptionService.loadModel(
                                         for: transcribeCppModel)
-                                    if Task.isCancelled || self.shouldCancelRecording
-                                        || (self.activeRecordingStartID != startID
-                                            && self.recordingState == .idle)
-                                    {
+                                    if shouldCleanupStalePreload() {
                                         await self.serviceRegistry.transcribeCppTranscriptionService.cleanup()
                                     }
                                 }
@@ -993,7 +993,7 @@ class VoiceInkEngine: NSObject, ObservableObject {
         activeRecordingUseCase = .newSession
         await finishRecorderSession()
         await whisperModelManager.cleanupResources()
-        await serviceRegistry.cleanup()
+        await serviceRegistry.cleanup(forShutdown: forShutdown)
         if forShutdown {
             VoiceprintMossFormer2Model.unload()
             VoiceprintSpeakerModel.unload()

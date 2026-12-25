@@ -37,11 +37,13 @@ enum VoiceprintMossFormer2Model {
     static let chunkOverlapSamples = 48_000       // 3.0 s at 16 kHz
     private static let overlapEdgeGuardSamples = 160  // 10 ms conv boundary guard
 
-    private static let stateLock = NSLock()
+    // Lock order: always `inferenceLock` -> `stateLock` (never reverse).
     private static let inferenceLock = NSLock()
+    private static let stateLock = NSLock()
     private static var loadedGraph: MossFormer2Graph?
     private static var activeSeparationCount = 0
     private static var pendingUnload = false
+    private static var idleUnloadGeneration: UInt64 = 0
     private static var idleUnloadTask: Task<Void, Never>?
     private static var memoryPressureSource: DispatchSourceMemoryPressure?
     private static let logger = Logger(subsystem: "com.prakashjoshipax.voiceink", category: "VoiceprintMossFormer2")
@@ -135,10 +137,12 @@ enum VoiceprintMossFormer2Model {
 
     private static func scheduleIdleUnloadLocked() {
         idleUnloadTask?.cancel()
+        idleUnloadGeneration &+= 1
+        let generation = idleUnloadGeneration
         idleUnloadTask = Task.detached(priority: .utility) {
             try? await Task.sleep(for: idleUnloadDelay)
             guard !Task.isCancelled else { return }
-            unloadIfIdle()
+            unloadIfIdle(generation: generation)
         }
     }
 
@@ -162,9 +166,19 @@ enum VoiceprintMossFormer2Model {
         Stream.gpu.synchronize()
     }
 
-    private static func unloadIfIdle() {
+    private static func unloadIfIdle(generation: UInt64) {
+        // Hold `inferenceLock` across GPU cache drain so `Memory.cacheLimit` cannot be
+        // clobbered mid-inference by a concurrently starting load/separation.
+        inferenceLock.lock()
+        defer { inferenceLock.unlock() }
+
         let dropped: MossFormer2Graph? = stateLock.withLock {
-            guard activeSeparationCount == 0, let graph = loadedGraph else { return nil }
+            guard idleUnloadGeneration == generation,
+                activeSeparationCount == 0,
+                let graph = loadedGraph
+            else {
+                return nil
+            }
             idleUnloadTask?.cancel()
             idleUnloadTask = nil
             loadedGraph = nil
@@ -185,12 +199,12 @@ enum VoiceprintMossFormer2Model {
             installMemoryPressureMonitorIfNeededLocked()
             idleUnloadTask?.cancel()
             idleUnloadTask = nil
-            if loadedGraph != nil {
+            idleUnloadGeneration &+= 1
+            if loadedGraph != nil && !pendingUnload {
                 scheduleIdleUnloadLocked()
                 return true
             }
             activeSeparationCount += 1
-            pendingUnload = false
             return false
         }
         if alreadyLoaded { return }
@@ -205,6 +219,7 @@ enum VoiceprintMossFormer2Model {
                     pendingUnload = false
                     idleUnloadTask?.cancel()
                     idleUnloadTask = nil
+                    idleUnloadGeneration &+= 1
                     return g
                 }
                 if activeSeparationCount == 0 && loadedGraph != nil {
@@ -244,29 +259,29 @@ enum VoiceprintMossFormer2Model {
     }
 
     static func unload() {
-        enum Action {
-            case deferUntilIdle
-            case drop(MossFormer2Graph?)
-        }
-        let action: Action = stateLock.withLock {
-            idleUnloadTask?.cancel()
-            idleUnloadTask = nil
-            if activeSeparationCount > 0 {
-                pendingUnload = true
-                return .deferUntilIdle
+        // Non-blocking try on `inferenceLock` preserves lock order (`inferenceLock` -> `stateLock`)
+        // and prevents clobbering `Memory.cacheLimit` while inference is active.
+        if inferenceLock.try() {
+            defer { inferenceLock.unlock() }
+            let dropped: MossFormer2Graph? = stateLock.withLock {
+                idleUnloadTask?.cancel()
+                idleUnloadTask = nil
+                idleUnloadGeneration &+= 1
+                let g = loadedGraph
+                loadedGraph = nil
+                pendingUnload = false
+                return g
             }
-            let g = loadedGraph
-            loadedGraph = nil
-            pendingUnload = false
-            return .drop(g)
-        }
-        switch action {
-        case .deferUntilIdle:
-            return
-        case .drop(let graph):
-            releaseGraphAndDrainGPU(graph)
-            if graph != nil {
+            releaseGraphAndDrainGPU(dropped)
+            if dropped != nil {
                 logger.notice("MossFormer2 MLX FP16 unloaded and GPU cache cleared")
+            }
+        } else {
+            stateLock.withLock {
+                idleUnloadTask?.cancel()
+                idleUnloadTask = nil
+                idleUnloadGeneration &+= 1
+                pendingUnload = true
             }
         }
     }
@@ -291,6 +306,7 @@ enum VoiceprintMossFormer2Model {
             installMemoryPressureMonitorIfNeededLocked()
             idleUnloadTask?.cancel()
             idleUnloadTask = nil
+            idleUnloadGeneration &+= 1
             activeSeparationCount += 1
         }
 
@@ -304,6 +320,7 @@ enum VoiceprintMossFormer2Model {
                     pendingUnload = false
                     idleUnloadTask?.cancel()
                     idleUnloadTask = nil
+                    idleUnloadGeneration &+= 1
                     return g
                 }
                 if activeSeparationCount == 0 && loadedGraph != nil {

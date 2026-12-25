@@ -50,6 +50,7 @@ enum VoiceprintSpeakerModel {
     private static var embeddingModel: MLModel?
     private static var activeEmbedCount = 0
     private static var pendingUnload = false
+    private static var idleUnloadGeneration: UInt64 = 0
     private static var idleUnloadTask: Task<Void, Never>?
     private static var memoryPressureSource: DispatchSourceMemoryPressure?
     private static let logger = Logger(subsystem: "com.prakashjoshipax.voiceink", category: "VoiceprintSpeakerModel")
@@ -151,17 +152,24 @@ enum VoiceprintSpeakerModel {
 
     private static func scheduleIdleUnloadLocked() {
         idleUnloadTask?.cancel()
+        idleUnloadGeneration &+= 1
+        let generation = idleUnloadGeneration
         idleUnloadTask = Task.detached(priority: .utility) {
             try? await Task.sleep(for: idleUnloadDelay)
             guard !Task.isCancelled else { return }
-            unloadIfIdle()
+            unloadIfIdle(generation: generation)
         }
     }
 
-    private static func unloadIfIdle() {
+    private static func unloadIfIdle(generation: UInt64) {
         var dropped: (MLModel?, MLModel?) = (nil, nil)
         let didUnload: Bool = lock.withLock {
-            guard activeEmbedCount == 0, preprocessorModel != nil || embeddingModel != nil else { return false }
+            guard idleUnloadGeneration == generation,
+                activeEmbedCount == 0,
+                preprocessorModel != nil || embeddingModel != nil
+            else {
+                return false
+            }
             idleUnloadTask?.cancel()
             idleUnloadTask = nil
             dropped = (preprocessorModel, embeddingModel)
@@ -179,17 +187,13 @@ enum VoiceprintSpeakerModel {
         }
     }
 
-    static func load() throws {
-        lock.lock()
-        defer { lock.unlock() }
+    private static func loadLockedIfNeeded() throws -> (prep: MLModel, emb: MLModel) {
         installMemoryPressureMonitorIfNeededLocked()
         idleUnloadTask?.cancel()
         idleUnloadTask = nil
-        if preprocessorModel != nil && embeddingModel != nil {
-            if activeEmbedCount == 0 {
-                scheduleIdleUnloadLocked()
-            }
-            return
+        idleUnloadGeneration &+= 1
+        if let prep = preprocessorModel, let emb = embeddingModel {
+            return (prep, emb)
         }
 
         guard isDownloaded else {
@@ -220,10 +224,25 @@ enum VoiceprintSpeakerModel {
         preprocessorModel = prep
         embeddingModel = emb
         pendingUnload = false
+        logger.notice("CAM++ v2 CoreML speaker model loaded")
+        return (prep, emb)
+    }
+
+    static func load() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        _ = try loadLockedIfNeeded()
         if activeEmbedCount == 0 {
             scheduleIdleUnloadLocked()
         }
-        logger.notice("CAM++ v2 CoreML speaker model loaded")
+    }
+
+    private static func acquireModels() throws -> (prep: MLModel, emb: MLModel) {
+        lock.lock()
+        defer { lock.unlock() }
+        let models = try loadLockedIfNeeded()
+        activeEmbedCount += 1
+        return models
     }
 
     static func unload() {
@@ -231,6 +250,7 @@ enum VoiceprintSpeakerModel {
         let didUnload: Bool = lock.withLock {
             idleUnloadTask?.cancel()
             idleUnloadTask = nil
+            idleUnloadGeneration &+= 1
             if activeEmbedCount > 0 {
                 pendingUnload = true
                 return false
@@ -263,25 +283,8 @@ enum VoiceprintSpeakerModel {
                 userInfo: [NSLocalizedDescriptionKey: "Empty audio samples"]
             )
         }
-        try load()
 
-        lock.lock()
-        idleUnloadTask?.cancel()
-        idleUnloadTask = nil
-        let prep = preprocessorModel
-        let emb = embeddingModel
-        if prep != nil && emb != nil {
-            activeEmbedCount += 1
-        }
-        lock.unlock()
-
-        guard let prep, let emb else {
-            throw NSError(
-                domain: "VoiceprintSpeakerModel",
-                code: 2,
-                userInfo: [NSLocalizedDescriptionKey: "Speaker models not loaded"]
-            )
-        }
+        let (prep, emb) = try acquireModels()
 
         defer {
             var dropped: (MLModel?, MLModel?) = (nil, nil)
@@ -294,6 +297,7 @@ enum VoiceprintSpeakerModel {
                     pendingUnload = false
                     idleUnloadTask?.cancel()
                     idleUnloadTask = nil
+                    idleUnloadGeneration &+= 1
                     return dropped.0 != nil || dropped.1 != nil
                 }
                 if activeEmbedCount == 0 && (preprocessorModel != nil || embeddingModel != nil) {

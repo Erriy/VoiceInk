@@ -114,5 +114,13 @@ struct MemoryManagementTests {
         await cache.release(second)
         await cache.unload()
         #expect(second.cleanupCount == 1)
+
+        // Prewarm loads via serialized access lock and unloads cleanly.
+        try await cache.prewarm()
+        #expect(cache.isLoaded)
+        #expect(created.count == 3)
+        await cache.unload()
+        #expect(!cache.isLoaded)
+        #expect(created[2].cleanupCount == 1)
     }
 }

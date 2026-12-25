@@ -156,17 +156,21 @@ class AudioPlayerManager: ObservableObject {
         timer = nil
     }
 
-    func cleanup() {
+    private func releaseResources() {
         waveformTask?.cancel()
         waveformTask = nil
         stopTimer()
         audioPlayer?.stop()
         audioPlayer = nil
+    }
+
+    func cleanup() {
+        releaseResources()
         isPlaying = false
     }
 
     deinit {
-        cleanup()
+        releaseResources()
     }
 }
 

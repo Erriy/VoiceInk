@@ -14,7 +14,8 @@ extension StreamingUnifiedAsrManager: UnifiedModel {}
 /// Retains a model and gives one recording at a time access to its mutable state.
 @MainActor
 final class UnifiedModelCache<Manager: UnifiedModel> {
-    private var modelTask: Task<Manager, Error>?
+    private var modelTask: (generation: UInt64, task: Task<Manager, Error>)?
+    private var loadGeneration: UInt64 = 0
     private let access = UnifiedModelAccess()
     private let makeManager: () -> Manager
     private let logger = Logger(subsystem: "com.prakashjoshipax.voiceink", category: "UnifiedModelCache")
@@ -25,22 +26,33 @@ final class UnifiedModelCache<Manager: UnifiedModel> {
 
     func getOrLoad() async throws -> Manager {
         // The completed task also retains its model for subsequent recordings.
-        if let modelTask { return try await modelTask.value }
+        if let existing = modelTask { return try await existing.task.value }
+        loadGeneration &+= 1
+        let generation = loadGeneration
         let task = Task { @MainActor in
             let loaded = makeManager()
             let start = Date()
             do {
                 try await loaded.loadModels(from: FluidAudioModelManager.parakeetUnifiedCacheDirectory())
             } catch {
-                modelTask = nil
+                if self.modelTask?.generation == generation {
+                    self.modelTask = nil
+                }
                 await loaded.cleanup()
                 throw error
             }
             logger.notice("Unified \(String(describing: Manager.self), privacy: .public) loaded in \(Date().timeIntervalSince(start), format: .fixed(precision: 3), privacy: .public)s")
             return loaded
         }
-        modelTask = task
+        modelTask = (generation, task)
         return try await task.value
+    }
+
+    func prewarm() async throws {
+        await access.lock()
+        defer { access.unlock() }
+        try Task.checkCancellation()
+        _ = try await getOrLoad()
     }
 
     func acquire() async throws -> Manager {
@@ -83,10 +95,10 @@ final class UnifiedModelCache<Manager: UnifiedModel> {
     func unload() async {
         await access.lock()
         defer { access.unlock() }
-        guard let task = modelTask else { return }
+        guard let entry = modelTask else { return }
         modelTask = nil
-        task.cancel()
-        if let loaded = try? await task.value {
+        entry.task.cancel()
+        if let loaded = try? await entry.task.value {
             await loaded.cleanup()
         }
         logger.notice("Unified \(String(describing: Manager.self), privacy: .public) unloaded")
